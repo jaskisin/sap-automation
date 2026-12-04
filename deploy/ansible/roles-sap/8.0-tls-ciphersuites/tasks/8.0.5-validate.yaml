@@ -1,0 +1,227 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# /*---------------------------------------------------------------------------8
+# |                                                                            |
+# |         TLS cipher suites - validation                                     |
+# |                                                                            |
+# |         When a value enables TLS 1.3, checks in the SAP developer traces   |
+# |         that the SAP kernel did not disable TLS 1.3, and shows the result  |
+# |         of every host and of SAP HANA. No HTTPS port is used               |
+# |                                                                            |
+# +------------------------------------4--------------------------------------*/
+
+---
+
+- name:                                "8.0.5 TLS cipher suites - Validate the SAP instances"
+  when:                                tls_tier != 'none'
+  block:
+    - name:                            "8.0.5 TLS cipher suites - Determine the activation status"
+      ansible.builtin.set_fact:
+        tls_activation: >-
+          {%- set restarted = (hostvars[tls_primary_host].tls_restarted | default(false))
+                              if tls_tier == 'abap' else tls_webdisp_restarted -%}
+          {%- if not tls_scope_supported -%}skipped
+          {%- elif ansible_check_mode -%}check_mode
+          {%- elif restarted | bool -%}restarted
+          {%- elif tls_scope_changed or (tls_force_restart | bool) -%}pending
+          {%- else -%}unchanged
+          {%- endif -%}
+
+    # An SAP Web Dispatcher on a host with ABAP instances is stopped before and
+    # started after the SAP system, but not when only SAP HANA required the
+    # restart
+    - name:                            "8.0.5 TLS cipher suites - Determine the activation status of the Web Dispatcher"
+      ansible.builtin.set_fact:
+        tls_webdisp_activation: >-
+          {%- if tls_webdisp_nr | length == 0 -%}none
+          {%- elif tls_tier == 'web' or tls_activation in ['skipped', 'check_mode'] -%}{{ tls_activation }}
+          {%- elif tls_webdisp_restarted | bool -%}restarted
+          {%- elif tls_scope_changed or (tls_force_restart | bool) -%}pending
+          {%- else -%}unchanged
+          {%- endif -%}
+
+    # Without a restart in this run the parameters are only validated when they
+    # were already set, the SAP instances are expected to be restarted since then
+    - name:                            "8.0.5 TLS cipher suites - Determine if the activation is validated"
+      ansible.builtin.set_fact:
+        tls_validate:                  "{{ tls_activation == 'restarted' or (tls_activation == 'unchanged' and (tls_restart | bool)) }}"
+        tls_validate_webdisp:          "{{ tls_webdisp_activation == 'restarted' or (tls_webdisp_activation == 'unchanged' and (tls_restart | bool)) }}"
+
+    - name:                            "8.0.5 TLS cipher suites - Determine the developer traces to check"
+      ansible.builtin.set_fact:
+        tls_trace_names: >-
+          {{ ((['disp', 'icm', 'ms', 'w0'] if tls_validate else [])
+              + (['webdisp'] if tls_validate_webdisp else [])) if (tls_enables_tls13 | bool) else [] }}
+
+    - name:                            "8.0.5 TLS cipher suites - Check the developer traces"
+      when:                            tls_trace_names | length > 0
+      become:                          true
+      become_user:                     "{{ tls_sidadm }}"
+      block:
+        - name:                        "8.0.5 TLS cipher suites - Find the developer traces"
+          ansible.builtin.find:
+            paths:                     "/usr/sap/{{ tls_sid }}"
+            patterns:                  "^dev_({{ tls_trace_names | join('|') }})$"
+            use_regex:                 true
+            recurse:                   true
+            depth:                     3
+            file_type:                 file
+          register:                    tls_traces
+
+        - name:                        "8.0.5 TLS cipher suites - Search the developer traces for disabled TLS 1.3"
+          ansible.builtin.command:
+            argv:                      "{{ ['grep', '-l', '-a', '-F', '-e', 'Disabling TLS 1.3', '--'] + (tls_traces.files | map(attribute='path') | sort) }}"
+          register:                    tls_trace_errors
+          changed_when:                false
+          failed_when:                 false
+          when:                        tls_traces.matched > 0
+
+    - name:                            "8.0.5 TLS cipher suites - Collect the validation errors"
+      ansible.builtin.set_fact:
+        tls_validation_errors: >-
+          {%- set errors = [] -%}
+          {%- if (tls_trace_errors.stdout_lines | default([])) | length > 0 -%}
+          {%-   set _ = errors.append('the SAP kernel disabled TLS 1.3, see ' ~ (tls_trace_errors.stdout_lines | join(', '))) -%}
+          {%- endif -%}
+          {{ errors }}
+
+    - name:                            "8.0.5 TLS cipher suites - Show the result"
+      ansible.builtin.debug:
+        msg: >-
+          {%- set colocated = tls_tier == 'abap' and tls_webdisp_nr | length > 0 -%}
+          {%- set lines = [tls_scope_name ~ ': ' ~ ('SAP Web Dispatcher' if tls_tier == 'web' else 'SAP') ~ ' instance ' ~ tls_instance_number
+                           ~ ((' and SAP Web Dispatcher instance ' ~ tls_webdisp_nr) if colocated else '')] -%}
+          {%- set _ = lines.append('SAP kernel release ' ~ (tls_kernel_release | default('unknown', true)) ~ ' patch ' ~ (tls_kernel_patch | default('unknown', true))
+                                   ~ ', CommonCryptoLib ' ~ (tls_ccl_version | default('unknown', true))) -%}
+          {%- set backups = (hostvars[tls_primary_host].tls_profile_backups | default([])) if tls_scope == 'system' else tls_profile_backups -%}
+          {%- for parameter in tls_parameters -%}
+          {%-   set _ = lines.append(parameter.name ~ ' = ' ~ parameter.value) -%}
+          {%- endfor -%}
+          {%- if tls_activation == 'skipped' -%}
+          {%-   set _ = lines.append('The TLS cipher suites are not changed, the prerequisites are not met: ' ~ (tls_blockers | join('; '))) -%}
+          {%- elif not tls_scope_changed -%}
+          {%-   set _ = lines.append('The TLS profile parameters are already set') -%}
+          {%- elif ansible_check_mode -%}
+          {%-   set _ = lines.append('Check mode: the TLS profile parameters would be set') -%}
+          {%- else -%}
+          {%-   set _ = lines.append('The TLS profile parameters were set, backups: ' ~ (backups | join(', ') | default('none', true))) -%}
+          {%- endif -%}
+          {%- if tls_activation == 'check_mode' and (tls_restart_required or (tls_tier == 'abap' and tls_hana_restart_required)) -%}
+          {%-   set _ = lines.append('Check mode: the ' ~ tls_scope_name ~ ' would be restarted') -%}
+          {%- elif tls_activation == 'restarted' and tls_tier == 'web' -%}
+          {%-   set _ = lines.append('The SAP Web Dispatcher instance ' ~ tls_instance_number ~ ' was restarted') -%}
+          {%- elif tls_activation == 'restarted' -%}
+          {%-   set _ = lines.append('The ' ~ tls_scope_name ~ ' was restarted (sapcontrol StopSystem/StartSystem ALL)') -%}
+          {%- elif tls_activation == 'pending' and not (tls_restart | bool) -%}
+          {%-   set _ = lines.append('Restart the SAP instances to activate the TLS profile parameters (tls_restart is false)') -%}
+          {%- elif tls_activation == 'pending' -%}
+          {%-   set _ = lines.append('WARNING: the SAP instances were not restarted because of failures, '
+                                     ~ 'restart them or rerun the playbook with tls_force_restart=true to activate the TLS profile parameters') -%}
+          {%- elif tls_activation == 'unchanged' and not (tls_restart | bool) and (tls_enables_tls13 | bool) -%}
+          {%-   set _ = lines.append('The SAP developer traces are not checked as tls_restart is false') -%}
+          {%- endif -%}
+          {%- if colocated and tls_webdisp_activation == 'check_mode' and tls_restart_required -%}
+          {%-   set _ = lines.append('Check mode: the SAP Web Dispatcher instance ' ~ tls_webdisp_nr ~ ' would be restarted') -%}
+          {%- elif colocated and tls_webdisp_activation == 'restarted' -%}
+          {%-   set _ = lines.append('The SAP Web Dispatcher instance ' ~ tls_webdisp_nr ~ ' was restarted') -%}
+          {%- elif colocated and tls_webdisp_activation == 'pending' and tls_activation == 'restarted' -%}
+          {%-   set _ = lines.append('WARNING: the SAP Web Dispatcher instance ' ~ tls_webdisp_nr ~ ' was not restarted because of failures, '
+                                     ~ 'restart it to activate the TLS profile parameters') -%}
+          {%- endif -%}
+          {%- if (tls_traces.matched | default(0)) > 0 and (tls_trace_errors.stdout_lines | default([])) | length == 0 -%}
+          {%-   set _ = lines.append('No TLS 1.3 errors in ' ~ tls_traces.matched ~ ' SAP developer traces') -%}
+          {%- endif -%}
+          {%- for error in tls_validation_errors -%}
+          {%-   set _ = lines.append('ERROR: ' ~ error) -%}
+          {%- endfor -%}
+          {{ lines }}
+
+# SAP HANA is reported once, by the coordinating host or another SAP HANA host
+- name:                                "8.0.5 TLS cipher suites - Determine the host that reports SAP HANA"
+  ansible.builtin.set_fact:
+    tls_hana_report_host:              "{{ ([tls_hana_primary_host] + tls_hana_hosts) | select('in', ansible_play_hosts) | first | default('') }}"
+
+- name:                                "8.0.5 TLS cipher suites - Determine the SAP HANA activation status"
+  ansible.builtin.set_fact:
+    tls_hana_activation: >-
+      {%- set restarted = (hostvars[tls_hana_primary_host].tls_hana_restarted | default(false))
+                          if tls_hana_primary_host | length > 0 else false -%}
+      {%- if not tls_scope_supported -%}skipped
+      {%- elif ansible_check_mode -%}check_mode
+      {%- elif restarted | bool -%}restarted
+      {%- elif tls_hana_changed or (tls_force_restart | bool) -%}pending
+      {%- else -%}unchanged
+      {%- endif -%}
+  when:
+    - inventory_hostname == tls_hana_report_host
+    - tls_hana_parameters | length > 0
+
+# The activation of the SAP HANA parameters can be checked with SQL, see the readme
+- name:                                "8.0.5 TLS cipher suites - Show the result for SAP HANA"
+  ansible.builtin.debug:
+    msg: >-
+      {%- set coordinator = hostvars[tls_hana_primary_host] if tls_hana_primary_host | length > 0 else {} -%}
+      {%- set changed_hosts = coordinator.tls_hana_changed_hosts | default([]) -%}
+      {%- set shared = ' (global.ini is shared by the hosts of a site)' if (tls_hana_scale_out | bool) else '' -%}
+      {%- set sites = [] -%}
+      {%- for site in tls_hana_site_hosts | default({}) | dict2items -%}
+      {%-   set mode = hostvars[site.key].tls_hana_sr_mode | default('', true) -%}
+      {%-   set role = ('primary, ' if mode == 'primary' else 'secondary ' ~ (mode or 'unknown') ~ ', ') if (tls_hana_ha | bool) else '' -%}
+      {%-   set versions = [] -%}
+      {%-   for host in site.value -%}
+      {%-     set _ = versions.append(hostvars[host].tls_hana_version | default('unknown', true)) -%}
+      {%-   endfor -%}
+      {%-   set _ = sites.append((site.value | join(', ')) ~ ' (' ~ role ~ 'version ' ~ (versions | unique | join(', ')) ~ ')') -%}
+      {%- endfor -%}
+      {%- set lines = ['SAP HANA ' ~ tls_hana_sid ~ ' instance ' ~ tls_hana_nr ~ ': ' ~ (sites | join('; '))] -%}
+      {%- for parameter in tls_hana_parameters -%}
+      {%-   set _ = lines.append('global.ini [communication] ' ~ parameter.name ~ ' = ' ~ parameter.value) -%}
+      {%- endfor -%}
+      {%- if tls_hana_max_capped | bool -%}
+      {%-   set _ = lines.append('sslmaxprotocolversion is TLS12, TLS 1.3 requires SAP HANA 2.0 SPS 07 or higher') -%}
+      {%- endif -%}
+      {%- if tls_hana_activation == 'skipped' -%}
+      {%-   set _ = lines.append('The SAP HANA parameters are not changed, the prerequisites are not met: ' ~ (tls_blockers | join('; '))) -%}
+      {%- elif (coordinator.tls_hana_ini_changed | default(false) | bool) and ansible_check_mode -%}
+      {%-   set _ = lines.append('Check mode: the SAP HANA parameters would be set on ' ~ (changed_hosts | join(', ')) ~ shared) -%}
+      {%- elif coordinator.tls_hana_ini_changed | default(false) | bool -%}
+      {%-   set _ = lines.append('The SAP HANA parameters were set on ' ~ (changed_hosts | join(', ')) ~ shared ~ ', backups: '
+                             ~ (coordinator.tls_hana_backups | default([]) | join(', ') | default('none', true))) -%}
+      {%- elif tls_hana_change_pending | bool -%}
+      {%-   set _ = lines.append('WARNING: the SAP HANA parameters were not set because of failures') -%}
+      {%- else -%}
+      {%-   set _ = lines.append('The SAP HANA parameters are already set') -%}
+      {%- endif -%}
+      {%- if tls_hana_activation == 'check_mode' and tls_hana_restart_required -%}
+      {%-   set _ = lines.append('Check mode: SAP HANA would be restarted'
+                             ~ (' while the Pacemaker cluster is in maintenance mode' if (tls_hana_ha | bool) else '')) -%}
+      {%- elif tls_hana_activation == 'restarted' -%}
+      {%-   set _ = lines.append('SAP HANA was restarted'
+                             ~ (', the scale-out landscape is ok' if (tls_hana_scale_out | bool) else '')
+                             ~ (', system replication is ACTIVE and the cluster maintenance mode is ended' if (tls_hana_ha | bool) else '')) -%}
+      {%- elif tls_hana_activation == 'pending' and not (tls_restart | bool) -%}
+      {%-   set _ = lines.append('Restart SAP HANA to activate the SAP HANA parameters (tls_restart is false)'
+                             ~ (', use the maintenance mode of the Pacemaker cluster' if (tls_hana_ha | bool) else '')) -%}
+      {%- elif tls_hana_activation == 'pending' and (coordinator.tls_hana_restart_attempted | default(false) | bool) -%}
+      {%-   set _ = lines.append('WARNING: the restart of SAP HANA failed, see the error of ' ~ tls_hana_primary_host) -%}
+      {%- elif tls_hana_activation == 'pending' -%}
+      {%-   set _ = lines.append('WARNING: SAP HANA was not restarted because of failures, restart it or rerun the playbook '
+                             ~ 'with tls_force_restart=true to activate the SAP HANA parameters') -%}
+      {%- endif -%}
+      {%- for result in coordinator.tls_hana_reconfig_results | default([]) -%}
+      {%-   set _ = lines.append('hdbnsutil -reconfig on ' ~ result) -%}
+      {%- endfor -%}
+      {{ lines }}
+  when:
+    - inventory_hostname == tls_hana_report_host
+    - tls_hana_parameters | length > 0
+
+- name:                                "8.0.5 TLS cipher suites - Validation failed"
+  ansible.builtin.fail:
+    msg:                               "The TLS configuration is not active for the {{ tls_scope_name }} on {{ inventory_hostname }}: {{ tls_validation_errors | join('; ') }}"
+  when:
+    - tls_fail_on_validation_error | bool
+    - tls_validation_errors | default([]) | length > 0
+
+...

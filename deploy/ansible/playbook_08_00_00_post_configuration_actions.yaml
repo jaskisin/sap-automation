@@ -31,11 +31,38 @@
 
 # /*---------------------------------------------------------------------------8
 # |                                                                            |
-# |      Currently this playbook does nothing, it's here to ensure that        |
-# |      custom ansible hooks in the Config Repo can be run after              |
-# |      the full installation and configuration of VMs for a system           |
+# |      Optional post configuration actions, custom ansible hooks in the      |
+# |      Config Repo can also be run after the full installation and           |
+# |      configuration of VMs for a system                                     |
+# |                                                                            |
+# |      TLS cipher suites, runs unless enable_tls_ciphersuites is false       |
 # |                                                                            |
 # +------------------------------------4--------------------------------------*/
+
+- hosts:                               "{{ sap_sid | upper }}_DB  :
+                                        {{ sap_sid | upper }}_SCS :
+                                        {{ sap_sid | upper }}_ERS :
+                                        {{ sap_sid | upper }}_PAS :
+                                        {{ sap_sid | upper }}_APP :
+                                        {{ sap_sid | upper }}_WEB"
+
+  name:                                "Post Configuration Actions Playbook: - TLS cipher suites"
+  remote_user:                         "{{ orchestration_ansible_user }}"
+  gather_facts:                        false                                   # The hosts are not contacted when enable_tls_ciphersuites is false
+  vars_files:
+    - vars/ansible-input-api.yaml                                              # API Input template with defaults
+
+  tasks:
+
+    - name:                            "Post Configuration Actions Playbook: - Configure the TLS cipher suites"
+      ansible.builtin.include_role:
+        name:                          roles-sap/8.0-tls-ciphersuites
+        apply:
+          tags:
+            - 8.0-tls-ciphersuites
+      when:                            enable_tls_ciphersuites | default(true) | bool
+      tags:
+        - 8.0-tls-ciphersuites
 
 
 - hosts:                               localhost

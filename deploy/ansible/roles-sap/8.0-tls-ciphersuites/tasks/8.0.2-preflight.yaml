@@ -1,0 +1,365 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# /*---------------------------------------------------------------------------8
+# |                                                                            |
+# |         TLS cipher suites - preflight checks                               |
+# |                                                                            |
+# |         Determines the scope of every host:                                |
+# |           system  - the SAP system, its SAP HANA database and an SAP Web   |
+# |                     Dispatcher using the same SID, the profiles are        |
+# |                     changed on the PAS                                     |
+# |           webdisp - an SAP Web Dispatcher with its own SID                 |
+# |         A scope is only changed when all of its hosts meet the             |
+# |         prerequisites, otherwise a warning is shown and it is skipped      |
+# |                                                                            |
+# +------------------------------------4--------------------------------------*/
+
+---
+
+- name:                                "8.0.2 TLS cipher suites - Classify the hosts"
+  ansible.builtin.set_fact:
+    tls_hosts: >-
+      {%- set result = {} -%}
+      {%- for host in query('inventory_hostnames', tls_inventory_groups | join(',')) -%}
+      {%-   set tiers = hostvars[host].supported_tiers -%}
+      {%-   if tiers | intersect(tls_abap_tiers) | length > 0 -%}
+      {%-     set kind = 'abap' -%}
+      {%-   elif tiers | intersect(tls_web_tiers) | length > 0 -%}
+      {%-     set kind = 'web' -%}
+      {%-   else -%}
+      {%-     set kind = 'none' -%}
+      {%-   endif -%}
+      {%-   set _ = result.update({host: {'tiers': tiers, 'tier': kind, 'hana': 'hana' in tiers}}) -%}
+      {%- endfor -%}
+      {{ result }}
+    tls_web_sid:                       "{{ (web_sid | default(sap_sid, true)) | upper }}"
+    tls_kernel_dir:                    ""
+    tls_kernel_release:                ""
+    tls_kernel_patch:                  ""
+    tls_ccl_version:                   ""
+    tls_host_issues:                   []
+
+# SAP HANA is changed for a single host, scale-out and system replication with
+# one or more hosts per site
+- name:                                "8.0.2 TLS cipher suites - Determine the instance hosts"
+  ansible.builtin.set_fact:
+    tls_tier: >-
+      {{ 'none' if (tls_hosts[inventory_hostname].tier == 'web' and not (tls_include_web_dispatcher | bool))
+         else tls_hosts[inventory_hostname].tier }}
+    tls_wd_instance_number:            "{{ '%02d' | format((wd_instance_number | default(web_instance_number)) | int) }}"
+    tls_abap_hosts:                    "{{ tls_hosts | dict2items | selectattr('value.tier', 'equalto', 'abap') | map(attribute='key') | list }}"
+    tls_web_hosts: >-
+      {{ (tls_hosts | dict2items | selectattr('value.tier', 'equalto', 'web') | map(attribute='key') | list)
+         if (tls_include_web_dispatcher | bool) else [] }}
+    tls_hana_hosts: >-
+      {{ (tls_hosts | dict2items | selectattr('value.hana') | map(attribute='key') | list)
+         if (tls_include_hana | bool) else [] }}
+    tls_primary_host: >-
+      {{ ((tls_hosts | dict2items | selectattr('value.tiers', 'contains', 'pas') | map(attribute='key') | list)
+          + (tls_hosts | dict2items | selectattr('value.tiers', 'contains', 'scs') | map(attribute='key') | list))
+         | first | default('') }}
+
+- name:                                "8.0.2 TLS cipher suites - End the play for hosts without instances in scope"
+  ansible.builtin.meta:                end_host
+  when:
+    - tls_tier == 'none'
+    - inventory_hostname not in tls_hana_hosts
+
+- name:                                "8.0.2 TLS cipher suites - Determine the instance"
+  ansible.builtin.set_fact:
+    tls_shared_web:                    "{{ tls_web_sid == (sap_sid | upper) }}"
+    tls_sid:                           "{{ (tls_web_sid if tls_tier == 'web' else sap_sid) | upper }}"
+    tls_binary:                        "{{ 'disp+work' if tls_tier == 'abap' else ('sapwebdisp' if tls_tier == 'web' else '') }}"
+    tls_binary_option:                 "{{ '-v' if tls_tier == 'abap' else ('-version' if tls_tier == 'web' else '') }}"
+    tls_instance_number: >-
+      {%- set tiers = tls_hosts[inventory_hostname].tiers -%}
+      {%- if tls_tier == 'none' -%}{%- set nr = '' -%}
+      {%- elif tls_tier == 'web' -%}{%- set nr = tls_wd_instance_number -%}
+      {%- elif 'pas' in tiers -%}{%- set nr = pas_instance_number -%}
+      {%- elif 'app' in tiers -%}{%- set nr = app_instance_number -%}
+      {%- elif 'scs' in tiers -%}{%- set nr = scs_instance_number -%}
+      {%- else -%}{%- set nr = ers_instance_number -%}
+      {%- endif -%}
+      {{ ('%02d' | format(nr | int)) if (nr | string | length > 0) else '' }}
+
+# Hosts with only SAP HANA (tier none) belong to the SAP system
+- name:                                "8.0.2 TLS cipher suites - Determine the scope"
+  ansible.builtin.set_fact:
+    tls_scope:                         "{{ 'system' if (tls_tier in ['abap', 'none'] or tls_shared_web) else 'webdisp' }}"
+    tls_sidadm:                        "{{ tls_sid | lower }}adm"
+    tls_profile_dir:                   "/sapmnt/{{ tls_sid }}/profile"
+
+- name:                                "8.0.2 TLS cipher suites - Determine the hosts in the scope"
+  ansible.builtin.set_fact:
+    tls_scope_hosts: >-
+      {{ ((tls_abap_hosts + (tls_web_hosts if tls_shared_web else []) + tls_hana_hosts) | unique | list)
+         if tls_scope == 'system' else tls_web_hosts }}
+    tls_scope_name:                    "{{ ('SAP system ' if tls_scope == 'system' else 'SAP Web Dispatcher ') ~ tls_sid }}"
+
+# SDAF lists the web tier for every single server deployment, an SAP Web
+# Dispatcher on a host with ABAP instances is only handled when it is installed
+- name:                                "8.0.2 TLS cipher suites - Check for a Web Dispatcher on the host"
+  ansible.builtin.stat:
+    path:                              "/usr/sap/{{ tls_web_sid }}/W{{ tls_wd_instance_number }}"
+    get_checksum:                      false
+    get_mime:                          false
+    get_attributes:                    false
+  register:                            tls_colocated_webdisp
+  when:
+    - tls_tier == 'abap'
+    - "'web' in tls_hosts[inventory_hostname].tiers"
+    - tls_include_web_dispatcher | bool
+
+- name:                                "8.0.2 TLS cipher suites - Determine the Web Dispatcher instance on the host"
+  ansible.builtin.set_fact:
+    tls_webdisp_nr: >-
+      {{ tls_wd_instance_number
+         if (tls_tier == 'web' or ((tls_colocated_webdisp.stat.exists | default(false)) and tls_shared_web))
+         else '' }}
+
+- name:                                "8.0.2 TLS cipher suites - Web Dispatcher with its own SID on a host with ABAP instances"
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: The SAP Web Dispatcher {{ tls_web_sid }} instance {{ tls_wd_instance_number }} on {{ inventory_hostname }}
+      is not changed, an SAP Web Dispatcher with its own SID is only supported on a separate host
+  when:
+    - tls_colocated_webdisp.stat.exists | default(false)
+    - not tls_shared_web
+
+- name:                                "8.0.2 TLS cipher suites - Check the SAP instances"
+  when:                                tls_tier != 'none'
+  block:
+    - name:                            "8.0.2 TLS cipher suites - Check the <sid>adm user"
+      ansible.builtin.getent:
+        database:                      passwd
+        key:                           "{{ tls_sidadm }}"
+        fail_key:                      false
+
+    - name:                            "8.0.2 TLS cipher suites - Record the <sid>adm user"
+      ansible.builtin.set_fact:
+        tls_user_exists:               "{{ ansible_facts.getent_passwd[tls_sidadm] is not none }}"
+
+    - name:                            "8.0.2 TLS cipher suites - Collect the kernel information"
+      when:                            tls_user_exists
+      become:                          true
+      become_user:                     "{{ tls_sidadm }}"
+      block:
+        - name:                        "8.0.2 TLS cipher suites - Find the kernel directory"
+          ansible.builtin.stat:
+            path:                      "{{ item }}/{{ tls_binary }}"
+            get_checksum:              false
+            get_mime:                  false
+            get_attributes:            false
+          loop:                        "{{ tls_kernel_dir_candidates }}"
+          register:                    tls_binary_stat
+
+        - name:                        "8.0.2 TLS cipher suites - Set the kernel directory"
+          ansible.builtin.set_fact:
+            tls_kernel_dir:            "{{ tls_binary_stat.results | selectattr('stat.exists') | map(attribute='item') | first | default('') }}"
+
+        - name:                        "8.0.2 TLS cipher suites - Check the default profile"
+          ansible.builtin.stat:
+            path:                      "{{ tls_profile_dir }}/DEFAULT.PFL"
+            get_checksum:              false
+            get_mime:                  false
+            get_attributes:            false
+          register:                    tls_default_profile
+
+        - name:                        "8.0.2 TLS cipher suites - Read the kernel and CommonCryptoLib versions"
+          when:                        tls_kernel_dir | length > 0
+          block:
+            # The SAP executables may write trace files into the working directory
+            - name:                    "8.0.2 TLS cipher suites - Create a working directory"
+              ansible.builtin.tempfile:
+                state:                 directory
+                prefix:                tls_
+              register:                tls_workdir
+              changed_when:            false
+              check_mode:              false
+
+            - name:                    "8.0.2 TLS cipher suites - Read the kernel version"
+              ansible.builtin.command:
+                argv:
+                  - /usr/bin/timeout
+                  - "120"
+                  - "{{ tls_kernel_dir }}/{{ tls_binary }}"
+                  - "{{ tls_binary_option }}"
+                chdir:                 "{{ tls_workdir.path }}"
+              environment:             "{{ tls_environment }}"
+              register:                tls_kernel_output
+              changed_when:            false
+              failed_when:             false
+              check_mode:              false
+
+            - name:                    "8.0.2 TLS cipher suites - Read the CommonCryptoLib version"
+              ansible.builtin.command:
+                argv:
+                  - /usr/bin/timeout
+                  - "120"
+                  - "{{ tls_kernel_dir }}/sapgenpse"
+                chdir:                 "{{ tls_workdir.path }}"
+              environment:             "{{ tls_environment }}"
+              register:                tls_ccl_output
+              changed_when:            false
+              failed_when:             false
+              check_mode:              false
+
+          always:
+            - name:                    "8.0.2 TLS cipher suites - Remove the working directory"
+              ansible.builtin.file:
+                path:                  "{{ tls_workdir.path }}"
+                state:                 absent
+              changed_when:            false
+              when:                    tls_workdir.path is defined
+              check_mode:              false
+
+    - name:                            "8.0.2 TLS cipher suites - Parse the kernel and CommonCryptoLib versions"
+      ansible.builtin.set_fact:
+        tls_kernel_release: >-
+          {{ [tls_kernel_output.stdout | default(''), tls_kernel_output.stderr | default('')]
+             | map('regex_search', '^[ \t]*kernel release[ \t]+([0-9]+)', '\1', multiline=true)
+             | select | map('first') | first | default('') }}
+        tls_kernel_patch: >-
+          {{ [tls_kernel_output.stdout | default(''), tls_kernel_output.stderr | default('')]
+             | map('regex_search', '^[ \t]*patch number[ \t]+([0-9]+)', '\1', multiline=true)
+             | select | map('first') | first | default('') }}
+        tls_ccl_version: >-
+          {{ [tls_ccl_output.stdout | default(''), tls_ccl_output.stderr | default('')]
+             | map('regex_search', 'CommonCryptoLib[^0-9]{0,100}([0-9]+[.][0-9]+[.][0-9]+)', '\1')
+             | select | map('first') | first | default('') }}
+
+    - name:                            "8.0.2 TLS cipher suites - Check the prerequisites"
+      ansible.builtin.set_fact:
+        tls_host_issues: >-
+          {%- set issues = [] -%}
+          {%- if not tls_user_exists -%}
+          {%-   set _ = issues.append('user ' ~ tls_sidadm ~ ' not found') -%}
+          {%- else -%}
+          {%-   if not (tls_default_profile.stat.exists | default(false)) -%}
+          {%-     set _ = issues.append(tls_profile_dir ~ '/DEFAULT.PFL not found') -%}
+          {%-   endif -%}
+          {%-   if tls_kernel_dir | length == 0 -%}
+          {%-     set _ = issues.append(tls_binary ~ ' not found in ' ~ (tls_kernel_dir_candidates | join(', '))) -%}
+          {%-   elif (tls_enables_tls13 | bool) and not (tls_skip_prerequisite_check | bool) -%}
+          {%-     if tls_kernel_release | length == 0 -%}
+          {%-       set _ = issues.append('the SAP kernel release could not be determined') -%}
+          {%-     elif (tls_kernel_release | int) < (tls_min_kernel_release | int) -%}
+          {%-       set _ = issues.append('SAP kernel release ' ~ tls_kernel_release ~ ' is lower than ' ~ tls_min_kernel_release
+                                          ~ ', required for TLS 1.3 (SAP Note 3318423)') -%}
+          {%-     endif -%}
+          {%-     if tls_ccl_version | length == 0 -%}
+          {%-       set _ = issues.append('the CommonCryptoLib version could not be determined') -%}
+          {%-     elif tls_ccl_version is version(tls_min_ccl_version | string, '<') -%}
+          {%-       set _ = issues.append('CommonCryptoLib ' ~ tls_ccl_version ~ ' is lower than ' ~ tls_min_ccl_version
+                                          ~ ', required for TLS 1.3 (SAP Note 1848999)') -%}
+          {%-     endif -%}
+          {%-   endif -%}
+          {%- endif -%}
+          {{ issues }}
+
+    # The SAP system is restarted with sapcontrol StopSystem/StartSystem, this
+    # is only done when all instances are running. For a highly available
+    # ASCS/ERS, the cluster is informed by the SAP HA connector (service/halib)
+    # that SDAF configures in the ASCS and ERS profiles
+    - name:                            "8.0.2 TLS cipher suites - Check the instances"
+      when:
+        - tls_restart | bool
+        - tls_host_issues | length == 0
+      become:                          true
+      become_user:                     "{{ tls_sidadm }}"
+      environment:                     "{{ tls_environment }}"
+      block:
+        - name:                        "8.0.2 TLS cipher suites - Get the system instance list"
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/timeout
+              - "120"
+              - sapcontrol
+              - -nr
+              - "{{ tls_instance_number }}"
+              - -function
+              - GetSystemInstanceList
+          register:                    tls_gsil
+          changed_when:                false
+          failed_when:                 false
+          check_mode:                  false
+          when:
+            - tls_scope == 'system'
+            - inventory_hostname == tls_primary_host
+
+        - name:                        "8.0.2 TLS cipher suites - Get the Web Dispatcher process list"
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/timeout
+              - "120"
+              - sapcontrol
+              - -nr
+              - "{{ tls_webdisp_nr }}"
+              - -function
+              - GetProcessList
+          register:                    tls_webdisp_processes
+          changed_when:                false
+          failed_when:                 false
+          check_mode:                  false
+          when:                        tls_webdisp_nr | length > 0
+
+        - name:                        "8.0.2 TLS cipher suites - Evaluate the instances"
+          ansible.builtin.set_fact:
+            tls_host_issues: >-
+              {%- set issues = tls_host_issues | list -%}
+              {%- if tls_gsil is not skipped -%}
+              {%-   if (tls_gsil.rc | default(-1)) != 0 or tls_instance_statuses | length == 0 -%}
+              {%-     set _ = issues.append('sapcontrol GetSystemInstanceList failed (rc ' ~ (tls_gsil.rc | default(-1)) ~ ')') -%}
+              {%-   elif tls_instance_statuses | difference(['GREEN']) | length > 0 -%}
+              {%-     set _ = issues.append('not all SAP instances are GREEN: ' ~ (tls_instance_lines | join('; '))) -%}
+              {%-   endif -%}
+              {%- endif -%}
+              {%- if tls_webdisp_processes is not skipped and (tls_webdisp_processes.rc | default(-1)) != 3 -%}
+              {%-   set _ = issues.append('SAP Web Dispatcher instance ' ~ tls_webdisp_nr ~ ' is not running (sapcontrol GetProcessList rc ' ~ (tls_webdisp_processes.rc | default(-1)) ~ ')') -%}
+              {%- endif -%}
+              {{ issues }}
+
+- name:                                "8.0.2 TLS cipher suites - Check SAP HANA"
+  ansible.builtin.include_tasks:       8.0.2.1-hana-preflight.yaml
+
+- name:                                "8.0.2 TLS cipher suites - Check the hosts in the scope"
+  ansible.builtin.set_fact:
+    tls_blockers: >-
+      {%- set blockers = [] -%}
+      {%- if tls_scope == 'system' and tls_primary_host | length == 0
+             and (tls_abap_hosts + (tls_web_hosts if tls_shared_web else [])) | length > 0 -%}
+      {%-   set _ = blockers.append('no host with a PAS or ASCS instance found in the inventory') -%}
+      {%- endif -%}
+      {%- for host in tls_scope_hosts -%}
+      {%-   if host not in ansible_play_hosts -%}
+      {%-     set _ = blockers.append(host ~ ': not active in this run (unreachable, failed, Windows or excluded by --limit)') -%}
+      {%-   elif hostvars[host].tls_host_issues | default([]) | length > 0 -%}
+      {%-     set _ = blockers.append(host ~ ': ' ~ (hostvars[host].tls_host_issues | join('; '))) -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {%- if tls_scope == 'system' -%}
+      {%-   set _ = blockers.extend(tls_hana_blockers) -%}
+      {%- endif -%}
+      {{ blockers }}
+
+- name:                                "8.0.2 TLS cipher suites - Check if the scope is supported"
+  ansible.builtin.set_fact:
+    tls_scope_supported:               "{{ tls_blockers | length == 0 }}"
+
+- name:                                "8.0.2 TLS cipher suites - Determine the host that changes the profiles"
+  ansible.builtin.set_fact:
+    tls_profile_editor:                "{{ tls_scope_supported and (tls_scope == 'webdisp' or inventory_hostname == tls_primary_host) }}"
+
+- name:                                "8.0.2 TLS cipher suites - Prerequisites not met"
+  ansible.builtin.debug:
+    msg: >-
+      {{ ['WARNING: The TLS cipher suites of the ' ~ tls_scope_name ~ ' are not changed, the prerequisites are not met']
+         + tls_blockers
+         + (['Set tls_include_hana to false to change the ' ~ tls_scope_name ~ ' without SAP HANA']
+            if (tls_blockers | select('search', 'SAP HANA') | list | length > 0) else []) }}
+  when:
+    - not tls_scope_supported
+    - inventory_hostname == (tls_scope_hosts | select('in', ansible_play_hosts) | first | default(''))
+
+...

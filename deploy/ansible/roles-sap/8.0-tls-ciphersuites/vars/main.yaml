@@ -1,0 +1,224 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# /*---------------------------------------------------------------------------8
+# |                                                                            |
+# |         TLS cipher suites - internal variables                             |
+# |                                                                            |
+# +------------------------------------4--------------------------------------*/
+
+---
+
+tls_windows_host:                      "{{ (ansible_connection | default('ssh')) in ['winrm', 'psrp'] or (os_type | default('') | lower) == 'windows' }}"
+
+# Hosts are classified by supported_tiers from the SDAF inventory, this covers
+# deployments where the ASCS, PAS and SAP Web Dispatcher instances are
+# co-located with other instances or with the database
+tls_inventory_groups:
+  - "{{ sap_sid | upper }}_SCS"
+  - "{{ sap_sid | upper }}_ERS"
+  - "{{ sap_sid | upper }}_PAS"
+  - "{{ sap_sid | upper }}_APP"
+  - "{{ sap_sid | upper }}_WEB"
+  - "{{ sap_sid | upper }}_DB"
+tls_abap_tiers:                        ['scs', 'ers', 'pas', 'app']
+tls_web_tiers:                         ['web']
+
+tls_parameters:
+  - { name: "ssl/ciphersuites",        value: "{{ tls_server_ciphersuites }}", variable: "tls_server_ciphersuites" }
+  - { name: "ssl/client_ciphersuites", value: "{{ tls_client_ciphersuites }}", variable: "tls_client_ciphersuites" }
+
+# The values are written verbatim, only allow characters used by cipher suite strings
+tls_cipher_pattern:                    '^[0-9]+:[A-Za-z0-9_:+!.-]*$'
+
+# The number at the start of a value is a bit mask, 1024 enables TLS 1.3 and
+# 128, 256 and 512 enable TLS 1.0, TLS 1.1 and TLS 1.2 (SAP Note 510007)
+tls_server_flags:                      "{{ (tls_server_ciphersuites | string).split(':') | first | int }}"
+tls_client_flags:                      "{{ (tls_client_ciphersuites | string).split(':') | first | int }}"
+tls_server_enables_tls13:              "{{ ((tls_server_flags | int) // 1024) % 2 == 1 }}"
+tls_client_enables_tls13:              "{{ ((tls_client_flags | int) // 1024) % 2 == 1 }}"
+tls_enables_tls13:                     "{{ (tls_server_enables_tls13 | bool) or (tls_client_enables_tls13 | bool) }}"
+
+# SAP Host Agent does not support TLS 1.3: it runs with SAP kernel 7.22 and
+# TLS 1.3 requires SAP kernel release 793 (SAP Note 3318423). Unless other
+# values are configured it uses the values of the SAP system without the
+# TLS 1.3 flag
+tls_host_agent_dir:                    /usr/sap/hostctrl/exe
+tls_host_agent_profile:                "{{ tls_host_agent_dir }}/host_profile"
+tls_host_agent_server_value: >-
+  {{ tls_host_agent_server_ciphersuites if (tls_host_agent_server_ciphersuites | string | length > 0)
+     else (((tls_server_flags | int) - (1024 if (tls_server_enables_tls13 | bool) else 0))
+           ~ ':' ~ ((tls_server_ciphersuites | string).split(':', 1) | last)) }}
+tls_host_agent_client_value: >-
+  {{ tls_host_agent_client_ciphersuites if (tls_host_agent_client_ciphersuites | string | length > 0)
+     else (((tls_client_flags | int) - (1024 if (tls_client_enables_tls13 | bool) else 0))
+           ~ ':' ~ ((tls_client_ciphersuites | string).split(':', 1) | last)) }}
+tls_host_agent_parameters:
+  - { name: "ssl/ciphersuites",        value: "{{ tls_host_agent_server_value }}", variable: "tls_host_agent_server_ciphersuites" }
+  - { name: "ssl/client_ciphersuites", value: "{{ tls_host_agent_client_value }}", variable: "tls_host_agent_client_ciphersuites" }
+
+# The TLS 1.3 flag was removed from a value of the SAP system (shown in the output)
+tls_host_agent_tls13_removed: >-
+  {{ ((tls_host_agent_server_ciphersuites | string | length == 0) and (tls_server_enables_tls13 | bool))
+     or ((tls_host_agent_client_ciphersuites | string | length == 0) and (tls_client_enables_tls13 | bool)) }}
+
+# Values which only enable TLS 1.3 (no TLS 1.0, TLS 1.1 or TLS 1.2 flag) are
+# not usable for the SAP Host Agent without the TLS 1.3 flag
+tls_host_agent_tls13_only: >-
+  {{ ((tls_host_agent_server_ciphersuites | string | length == 0) and (tls_server_enables_tls13 | bool)
+      and ((tls_server_flags | int) // 128) % 8 == 0)
+     or ((tls_host_agent_client_ciphersuites | string | length == 0) and (tls_client_enables_tls13 | bool)
+      and ((tls_client_flags | int) // 128) % 8 == 0) }}
+
+# Searched in this order for the SAP kernel
+tls_kernel_dir_candidates:
+  - "/usr/sap/{{ tls_sid }}/SYS/exe/run"
+  - "/usr/sap/{{ tls_sid }}/SYS/exe/uc/linuxx86_64"
+  - "/sapmnt/{{ tls_sid }}/exe/uc/linuxx86_64"
+
+tls_environment:
+  PATH:                                "{{ tls_kernel_dir }}:/usr/sap/hostctrl/exe:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  LD_LIBRARY_PATH:                     "{{ tls_kernel_dir }}"
+  DIR_LIBRARY:                         "{{ tls_kernel_dir }}"
+  SAPSYSTEMNAME:                       "{{ tls_sid }}"
+
+# sapcontrol GetSystemInstanceList lines:
+# hostname, instanceNr, httpPort, httpsPort, startPriority, features, dispstatus
+tls_instance_status_pattern:           '^[^,]+,[ ]*[0-9]+,[ ]*[0-9]+,[ ]*[0-9]+,.*,[ ]*(GREEN|YELLOW|RED|GRAY)[ ]*$'
+tls_instance_lines: >-
+  {{ tls_gsil.stdout_lines | default([]) | select('match', tls_instance_status_pattern) | list }}
+tls_instance_statuses: >-
+  {{ tls_instance_lines | map('regex_replace', tls_instance_status_pattern, '\1') | list }}
+
+tls_restart_delay:                     "{{ [tls_restart_poll_interval | int, 1] | max }}"
+tls_restart_retries:                   "{{ [((tls_restart_timeout | int) / (tls_restart_delay | int)) | round(0, 'ceil') | int, 1] | max }}"
+
+# Backups of the files changed for the SAP system, used in failure messages
+tls_system_backups: >-
+  {{ ((hostvars[tls_primary_host].tls_profile_backups | default([])) if tls_primary_host | length > 0 else [])
+     + ((hostvars[tls_hana_primary_host].tls_hana_backups | default([])) if tls_hana_primary_host | length > 0 else []) }}
+
+# SAP HANA: the parameters are set in the SYSTEM layer (global.ini on the
+# shared file system of each site, used by all hosts of a scale-out site), the
+# same paths the other SDAF roles use
+tls_hana_sid:                          "{{ db_sid | default('') | string | upper }}"
+tls_hana_sidadm:                       "{{ tls_hana_sid | lower }}adm"
+tls_hana_nr:                           "{{ '%02d' | format(db_instance_number | default(0) | int) }}"
+tls_hana_instance_dir:                 "/usr/sap/{{ tls_hana_sid }}/HDB{{ tls_hana_nr }}"
+tls_hana_shared_dir:                   "/hana/shared/{{ tls_hana_sid }}"
+tls_hana_global_ini:                   "{{ tls_hana_shared_dir }}/global/hdb/custom/config/global.ini"
+tls_hana_ha:                           "{{ database_high_availability | default(db_high_availability | default(false)) | bool }}"
+tls_hana_scale_out:                    "{{ database_scale_out | default(false) | bool }}"
+tls_hana_parameter_names:              ['sslminprotocolversion', 'sslmaxprotocolversion', 'sslciphersuites']
+
+# The first host of every site (tls_hana_site_hosts, 8.0.2.1) coordinates the
+# site: it reads the system replication mode and changes global.ini
+tls_hana_coordinators:                 "{{ tls_hana_site_hosts | default({}) | list }}"
+tls_hana_secondary_modes:              ['sync', 'syncmem', 'async', 'fullsync']
+
+# The environment SDAF uses for hdbnsutil (roles-db/4.0.1-hdb-hsr), tasks that
+# are delegated to another SAP HANA host set tls_hana_target_host
+tls_hana_target_host:                  "{{ inventory_hostname }}"
+tls_hana_retrieval_path:               "{{ tls_hana_instance_dir }}/{{ hostvars[tls_hana_target_host].virtual_host | default(tls_hana_target_host) }}"
+tls_hana_environment:
+  PATH:                                "{{ tls_hana_instance_dir }}:{{ tls_hana_instance_dir }}/exe:/usr/sap/hostctrl/exe:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  HOME:                                "/usr/sap/{{ tls_hana_sid }}/home"
+  LD_LIBRARY_PATH:                     "{{ tls_hana_instance_dir }}/exe"
+  DIR_LIBRARY:                         "{{ tls_hana_instance_dir }}/exe"
+  SAPSYSTEMNAME:                       "{{ tls_hana_sid }}"
+  SAP_RETRIEVAL_PATH:                  "{{ tls_hana_retrieval_path }}"
+  SECUDIR:                             "{{ tls_hana_retrieval_path }}/sec"
+
+# systemReplicationStatus.py is called like the SAPHanaSR resource agents call
+# it, in a login shell of <dbsid>adm. Return code 15 means ACTIVE
+tls_hana_sr_status_command:
+  - /usr/bin/timeout
+  - "120"
+  - su
+  - "-"
+  - "{{ tls_hana_sidadm }}"
+  - -c
+  - "{{ tls_hana_instance_dir }}/HDBSettings.sh systemReplicationStatus.py"
+tls_hana_sr_active_text:               "overall system replication status: ACTIVE"
+tls_hana_maintenance_command:          ['/usr/sbin/crm_attribute', '--type', 'crm_config', '--name', 'maintenance-mode']
+tls_hana_cluster_wait_command:
+  - /usr/bin/timeout
+  - "{{ tls_restart_timeout | int }}"
+  - /usr/sbin/crm_resource
+  - --wait
+
+# landscapeHostConfiguration.py is called like the SAPHanaSR-ScaleOut resource
+# agents call it. Return code 4 means ok and 3 info, other codes are a warning
+# (2) or an error. The output has a line per host and value, for example
+# host/<SAP HANA host>/nameServerActualRole=master
+tls_hana_landscape_command:
+  - /usr/bin/timeout
+  - "120"
+  - su
+  - "-"
+  - "{{ tls_hana_sidadm }}"
+  - -c
+  - "{{ tls_hana_instance_dir }}/HDBSettings.sh landscapeHostConfiguration.py --sapcontrol=1"
+tls_hana_landscape_ok_codes:           [3, 4]
+
+# The inventory host of the active master name server in the output of
+# landscapeHostConfiguration.py (tls_hana_landscape_output), SDAF installs
+# SAP HANA with the virtual host names of the inventory
+tls_hana_landscape_master: >-
+  {%- set masters = [] -%}
+  {%- for name in (tls_hana_landscape_output | default('') | regex_replace(' ', '')
+                   | regex_findall('^host/([^/]+)/nameServerActualRole=master$', multiline=True)) -%}
+  {%-   set _ = masters.append((name | lower).split('.') | first) -%}
+  {%- endfor -%}
+  {%- set hosts = [] -%}
+  {%- for host in tls_hana_hosts if ((hostvars[host].virtual_host | default(host) | lower).split('.') | first) in masters -%}
+  {%-   set _ = hosts.append(host) -%}
+  {%- endfor -%}
+  {{ hosts | first if (masters | length == 1 and hosts | length == 1) else '' }}
+
+# sapcontrol for the SAP HANA system, the function and its arguments are
+# appended. StopSystem HDB and StartSystem HDB stop and start all hosts of the
+# system (of the site with system replication) and return immediately, the
+# state is checked with GetSystemInstanceList
+tls_hana_sapcontrol:
+  - /usr/bin/timeout
+  - "120"
+  - sapcontrol
+  - -nr
+  - "{{ tls_hana_nr }}"
+  - -function
+tls_hana_instance_lines: >-
+  {{ tls_hana_gsil.stdout_lines | default([]) | select('match', tls_instance_status_pattern) | list }}
+tls_hana_instance_statuses: >-
+  {{ tls_hana_instance_lines | map('regex_replace', tls_instance_status_pattern, '\1') | list }}
+
+# SAP HANA uses a range of TLS versions instead of flags, empty values are
+# derived from the flags of tls_server_ciphersuites: the lowest and the highest
+# TLS version. Without the flag 32 newer TLS versions are also enabled, up to
+# TLS 1.2 or TLS 1.3 when its flag (1024) is set
+tls_hana_flag_versions: >-
+  {%- set versions = [] -%}
+  {%- for flag, version in [[128, 'TLS10'], [256, 'TLS11'], [512, 'TLS12'], [1024, 'TLS13']] -%}
+  {%-   if ((tls_server_flags | int) // flag) % 2 == 1 -%}
+  {%-     set _ = versions.append(version) -%}
+  {%-   endif -%}
+  {%- endfor -%}
+  {{ versions }}
+tls_hana_strict:                       "{{ ((tls_server_flags | int) // 32) % 2 == 1 }}"
+tls_hana_derived_min:                  "{{ tls_hana_flag_versions | first | default('') }}"
+tls_hana_derived_max: >-
+  {{ '' if tls_hana_flag_versions | length == 0
+     else (tls_hana_flag_versions | last) if (tls_hana_strict | bool)
+     else ('TLS13' if 'TLS13' in tls_hana_flag_versions else 'TLS12') }}
+tls_hana_min_explicit:                 "{{ tls_hana_min_protocol_version | default('', true) | string | trim | upper }}"
+tls_hana_max_explicit:                 "{{ tls_hana_max_protocol_version | default('', true) | string | trim | upper }}"
+tls_hana_min_requested:                "{{ tls_hana_min_explicit if tls_hana_min_explicit | length > 0 else tls_hana_derived_min }}"
+tls_hana_max_requested:                "{{ tls_hana_max_explicit if tls_hana_max_explicit | length > 0 else tls_hana_derived_max }}"
+tls_hana_ciphersuites_value: >-
+  {{ (tls_hana_ciphersuites | default('', true) | string | trim)
+     if (tls_hana_ciphersuites | default('', true) | string | trim | length > 0)
+     else ((tls_server_ciphersuites | string).split(':', 1) | last) }}
+tls_hana_versions_ranked:              ['TLS10', 'TLS11', 'TLS12', 'TLS13', 'MAX']
+tls_hana_cipher_pattern:               '^[A-Za-z0-9_:+!.-]+$'
+
+...

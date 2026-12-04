@@ -318,6 +318,10 @@ enable_os_monitoring:                   false
 enable_ha_monitoring:                   false
 # ------------------- End - Azure Monitor for SAP (AMS) variables --------------8
 
+# ------------------- Begin - TLS cipher suite variables -----------------------8
+enable_tls_ciphersuites:                true
+# ------------------- End - TLS cipher suite variables -------------------------8
+
 # ------------------- Begin - LVM Configuration variables ----------------------8
 vg_root:                                "rootvg"
 lv_root_size:                           10g

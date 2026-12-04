@@ -1,0 +1,156 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# /*---------------------------------------------------------------------------8
+# |                                                                            |
+# |         TLS cipher suites - SAP Host Agent                                 |
+# |                                                                            |
+# |         Sets the parameters in host_profile on every host and restarts the |
+# |         SAP Host Agent one host at a time. This runs before the SAP system |
+# |         is changed, a failure on a host blocks the change of its system    |
+# |                                                                            |
+# |         SAP Host Agent does not support TLS 1.3: it runs with SAP kernel   |
+# |         7.22, TLS 1.3 requires SAP kernel release 793 (SAP Note 3318423).  |
+# |         The values of the SAP system are used without the TLS 1.3 flag     |
+# |         (1024) unless the SAP Host Agent values are set (vars/main.yaml)   |
+# |                                                                            |
+# +------------------------------------4--------------------------------------*/
+
+---
+
+- name:                                "8.0.1 TLS cipher suites - Check the SAP Host Agent"
+  ansible.builtin.stat:
+    path:                              "{{ item }}"
+    get_checksum:                      false
+    get_mime:                          false
+    get_attributes:                    false
+  loop:
+    - "{{ tls_host_agent_profile }}"
+    - "{{ tls_host_agent_dir }}/saphostexec"
+  register:                            tls_host_agent_files
+
+- name:                                "8.0.1 TLS cipher suites - Initialize the SAP Host Agent status"
+  ansible.builtin.set_fact:
+    tls_host_agent_missing:            "{{ tls_host_agent_files.results | rejectattr('stat.exists') | map(attribute='item') | list }}"
+    tls_host_agent_changed:            false
+    tls_host_agent_backup:             ""
+    tls_host_agent_activation:         "not_installed"
+    tls_host_agent_errors:             []
+
+- name:                                "8.0.1 TLS cipher suites - SAP Host Agent not found"
+  ansible.builtin.debug:
+    msg:                               "WARNING: The SAP Host Agent is not changed on {{ inventory_hostname }}, {{ tls_host_agent_missing | join(' and ') }} not found"
+  when:                                tls_host_agent_missing | length > 0
+
+- name:                                "8.0.1 TLS cipher suites - Configure the SAP Host Agent"
+  when:                                tls_host_agent_missing | length == 0
+  block:
+    - name:                            "8.0.1 TLS cipher suites - Update the parameters in host_profile"
+      ansible.builtin.replace:
+        path:                          "{{ tls_host_agent_profile }}"
+        regexp:                        '^[ \t]*{{ item.name | regex_escape }}[ \t]*=.*$'
+        replace:                       "{{ item.name }} = {{ item.value }}"
+        backup:                        true
+      loop:                            "{{ tls_host_agent_parameters }}"
+      loop_control:
+        label:                         "{{ item.name }}"
+      register:                        tls_host_agent_replace
+
+    - name:                            "8.0.1 TLS cipher suites - Add the parameters to host_profile"
+      ansible.builtin.lineinfile:
+        path:                          "{{ tls_host_agent_profile }}"
+        regexp:                        '^[ \t]*{{ item.name | regex_escape }}[ \t]*='
+        line:                          "{{ item.name }} = {{ item.value }}"
+        backup:                        true
+      loop:                            "{{ tls_host_agent_parameters }}"
+      loop_control:
+        label:                         "{{ item.name }}"
+      register:                        tls_host_agent_lines
+
+    # Every change creates a backup, the first backup has the content before this run
+    - name:                            "8.0.1 TLS cipher suites - Record the host_profile changes"
+      ansible.builtin.set_fact:
+        tls_host_agent_changed:        "{{ tls_host_agent_replace is changed or tls_host_agent_lines is changed }}"
+        tls_host_agent_backup: >-
+          {{ ((tls_host_agent_replace.results | map(attribute='backup_file', default='') | list)
+              + (tls_host_agent_lines.results | map(attribute='backup', default='') | list)) | select | first | default('') }}
+
+    - name:                            "8.0.1 TLS cipher suites - Determine if the SAP Host Agent is restarted"
+      ansible.builtin.set_fact:
+        tls_host_agent_activate:       "{{ (tls_restart | bool) and (tls_host_agent_changed or (tls_force_restart | bool)) }}"
+
+    - name:                            "8.0.1 TLS cipher suites - Restart the SAP Host Agent in check mode"
+      ansible.builtin.debug:
+        msg:                           "Check mode: the SAP Host Agent would be restarted"
+      when:
+        - ansible_check_mode
+        - tls_host_agent_activate
+
+    - name:                            "8.0.1 TLS cipher suites - Restart the SAP Host Agent"
+      ansible.builtin.command:
+        argv:
+          - "{{ tls_host_agent_dir }}/saphostexec"
+          - -restart
+      register:                        tls_host_agent_restart
+      changed_when:                    true
+      failed_when:                     false
+      throttle:                        1
+      when:
+        - not ansible_check_mode
+        - tls_host_agent_activate
+
+    - name:                            "8.0.1 TLS cipher suites - Determine the SAP Host Agent activation status"
+      ansible.builtin.set_fact:
+        tls_host_agent_activation: >-
+          {%- if ansible_check_mode -%}check_mode
+          {%- elif tls_host_agent_restart is not skipped -%}{{ 'restarted' if tls_host_agent_restart.rc == 0 else 'failed' }}
+          {%- elif tls_host_agent_changed or (tls_force_restart | bool) -%}pending
+          {%- else -%}unchanged
+          {%- endif -%}
+
+    - name:                            "8.0.1 TLS cipher suites - Collect the SAP Host Agent errors"
+      ansible.builtin.set_fact:
+        tls_host_agent_errors: >-
+          {%- set errors = [] -%}
+          {%- if tls_host_agent_activation == 'failed' -%}
+          {%-   set output = (tls_host_agent_restart.stdout_lines | default([])) + (tls_host_agent_restart.stderr_lines | default([])) -%}
+          {%-   set _ = errors.append('saphostexec -restart failed (rc ' ~ tls_host_agent_restart.rc ~ ': '
+                                      ~ (output[-3:] | join(' ') | default('no output', true)) ~ ')') -%}
+          {%- endif -%}
+          {{ errors }}
+
+    - name:                            "8.0.1 TLS cipher suites - Show the SAP Host Agent result"
+      ansible.builtin.debug:
+        msg: >-
+          {%- set lines = ['SAP Host Agent: ' ~ tls_host_agent_profile] -%}
+          {%- for parameter in tls_host_agent_parameters -%}
+          {%-   set _ = lines.append(parameter.name ~ ' = ' ~ parameter.value) -%}
+          {%- endfor -%}
+          {%- if tls_host_agent_tls13_removed | bool -%}
+          {%-   set _ = lines.append('SAP Host Agent does not support TLS 1.3, the TLS 1.3 flag (1024) was removed from the values') -%}
+          {%- endif -%}
+          {%- if not tls_host_agent_changed -%}
+          {%-   set _ = lines.append('The profile parameters are already set') -%}
+          {%- elif ansible_check_mode -%}
+          {%-   set _ = lines.append('Check mode: the profile parameters would be set') -%}
+          {%- else -%}
+          {%-   set _ = lines.append('The profile parameters were set, backup: ' ~ (tls_host_agent_backup | default('none', true))) -%}
+          {%- endif -%}
+          {%- if tls_host_agent_activation == 'check_mode' and tls_host_agent_activate -%}
+          {%-   set _ = lines.append('Check mode: the SAP Host Agent would be restarted') -%}
+          {%- elif tls_host_agent_activation == 'restarted' -%}
+          {%-   set _ = lines.append('The SAP Host Agent was restarted') -%}
+          {%- elif tls_host_agent_activation == 'pending' -%}
+          {%-   set _ = lines.append('Restart the SAP Host Agent to activate the profile parameters (tls_restart is false)') -%}
+          {%- endif -%}
+          {%- for error in tls_host_agent_errors -%}
+          {%-   set _ = lines.append('ERROR: ' ~ error) -%}
+          {%- endfor -%}
+          {{ lines }}
+
+    - name:                            "8.0.1 TLS cipher suites - SAP Host Agent failed"
+      ansible.builtin.fail:
+        msg:                           "The TLS configuration of the SAP Host Agent failed on {{ inventory_hostname }}: {{ tls_host_agent_errors | join('; ') }}"
+      when:                            tls_host_agent_errors | length > 0
+
+...

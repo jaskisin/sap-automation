@@ -1,0 +1,101 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# /*---------------------------------------------------------------------------8
+# |                                                                            |
+# |         TLS cipher suites - SAP HANA parameters                            |
+# |                                                                            |
+# |         Runs on the coordinating SAP HANA host. The parameters are set     |
+# |         in the section communication of global.ini (SYSTEM layer), on      |
+# |         the primary first and then on the secondary, as every site of      |
+# |         SAP HANA system replication has its own global.ini. All hosts of   |
+# |         a scale-out site use the same global.ini (/hana/shared). Changed   |
+# |         files are backed up next to the original file.                     |
+# |                                                                            |
+# +------------------------------------4--------------------------------------*/
+
+---
+
+- name:                                "8.0.3.1 TLS cipher suites - Set the SAP HANA parameters"
+  become:                              true
+  become_user:                         "{{ tls_hana_sidadm }}"
+  block:
+    - name:                            "8.0.3.1 TLS cipher suites - Set the parameters in global.ini"
+      community.general.ini_file:
+        path:                          "{{ tls_hana_global_ini }}"
+        section:                       communication
+        option:                        "{{ item.name }}"
+        value:                         "{{ item.value }}"
+        create:                        false
+        backup:                        true
+        ignore_spaces:                 true
+      loop:                            "{{ tls_hana_parameters }}"
+      loop_control:
+        label:                         "{{ inventory_hostname }}: {{ item.name }} = {{ item.value }}"
+      register:                        tls_hana_ini_primary
+
+    - name:                            "8.0.3.1 TLS cipher suites - Set the parameters in global.ini of the secondary"
+      community.general.ini_file:
+        path:                          "{{ tls_hana_global_ini }}"
+        section:                       communication
+        option:                        "{{ item.1.name }}"
+        value:                         "{{ item.1.value }}"
+        create:                        false
+        backup:                        true
+        ignore_spaces:                 true
+      delegate_to:                     "{{ item.0 }}"
+      loop:                            "{{ tls_hana_secondary_hosts | product(tls_hana_parameters) | list }}"
+      loop_control:
+        label:                         "{{ item.0 }}: {{ item.1.name }} = {{ item.1.value }}"
+      register:                        tls_hana_ini_secondary
+
+  rescue:
+    - name:                            "8.0.3.1 TLS cipher suites - Record the failure"
+      ansible.builtin.set_fact:
+        tls_hana_ini_error: >-
+          '{{ ansible_failed_task.name | default('unknown') }}':
+          {{ ((ansible_failed_result.results | default([]) | select('failed') | map(attribute='msg', default='') | select | list)
+              + [ansible_failed_result.msg | default('unknown error')]) | first }}
+
+# Every change creates a backup, the first backup of a host has the content before this run
+- name:                                "8.0.3.1 TLS cipher suites - Record the SAP HANA changes"
+  ansible.builtin.set_fact:
+    tls_hana_ini_changed:              "{{ (tls_hana_ini_primary | default({})) is changed or (tls_hana_ini_secondary | default({})) is changed }}"
+    tls_hana_changed_hosts: >-
+      {%- set hosts = [] -%}
+      {%- if (tls_hana_ini_primary | default({})) is changed -%}
+      {%-   set _ = hosts.append(inventory_hostname) -%}
+      {%- endif -%}
+      {%- for host in tls_hana_secondary_hosts -%}
+      {%-   if (tls_hana_ini_secondary | default({})).results | default([]) | selectattr('item.0', 'equalto', host)
+               | select('changed') | list | length > 0 -%}
+      {%-     set _ = hosts.append(host) -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ hosts }}
+    tls_hana_backups: >-
+      {%- set backups = [] -%}
+      {%- set files = (tls_hana_ini_primary | default({})).results | default([])
+                      | map(attribute='backup_file', default='') | select | list -%}
+      {%- if files | length > 0 -%}
+      {%-   set _ = backups.append(inventory_hostname ~ ': ' ~ files[0]) -%}
+      {%- endif -%}
+      {%- for host in tls_hana_secondary_hosts -%}
+      {%-   set host_files = (tls_hana_ini_secondary | default({})).results | default([]) | selectattr('item.0', 'equalto', host)
+                             | map(attribute='backup_file', default='') | select | list -%}
+      {%-   if host_files | length > 0 -%}
+      {%-     set _ = backups.append(host ~ ': ' ~ host_files[0]) -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ backups }}
+
+- name:                                "8.0.3.1 TLS cipher suites - Setting the SAP HANA parameters failed"
+  ansible.builtin.fail:
+    msg: >-
+      Setting the SAP HANA parameters failed in {{ tls_hana_ini_error }}.
+      global.ini was changed on: {{ tls_hana_changed_hosts | join(', ') | default('no host', true) }},
+      backups: {{ tls_hana_backups | join(', ') | default('none', true) }}.
+      SAP HANA is not restarted, fix the error and run the playbook again
+  when:                                tls_hana_ini_error | length > 0
+
+...

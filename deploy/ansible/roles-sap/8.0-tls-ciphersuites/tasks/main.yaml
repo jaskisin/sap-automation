@@ -1,0 +1,105 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# /*---------------------------------------------------------------------------8
+# |                                                                            |
+# |         TLS cipher suites (ssl/ciphersuites, ssl/client_ciphersuites)      |
+# |         for the SAP Host Agent, the SAP application servers, the           |
+# |         ASCS/ERS instances and the SAP Web Dispatcher, and the TLS         |
+# |         versions and cipher suites of SAP HANA (global.ini)                |
+# |                                                                            |
+# +------------------------------------4--------------------------------------*/
+
+---
+
+- name:                                "8.0 TLS cipher suites - Validate the profile parameter values"
+  ansible.builtin.assert:
+    that:
+      - (item.value | string) is match(tls_cipher_pattern)
+    fail_msg:                          "Invalid value for {{ item.variable }} ({{ item.name }}): '{{ item.value }}'"
+    quiet:                             true
+  loop:                                "{{ tls_parameters + (tls_host_agent_parameters if (tls_include_host_agent | bool) else []) }}"
+  loop_control:
+    label:                             "{{ item.variable }}"
+
+- name:                                "8.0 TLS cipher suites - Validate the values for the SAP Host Agent"
+  ansible.builtin.assert:
+    that:
+      - not (tls_host_agent_tls13_only | bool)
+    fail_msg: >-
+      SAP Host Agent does not support TLS 1.3 and tls_server_ciphersuites or tls_client_ciphersuites
+      only enable TLS 1.3, set tls_host_agent_server_ciphersuites and tls_host_agent_client_ciphersuites
+      or set tls_include_host_agent to false
+    quiet:                             true
+  when:                                tls_include_host_agent | bool
+
+- name:                                "8.0 TLS cipher suites - Validate the values for SAP HANA"
+  ansible.builtin.assert:
+    that:
+      - tls_hana_min_explicit in ['', 'TLS10', 'TLS11', 'TLS12', 'TLS13']
+      - tls_hana_max_explicit in ['', 'TLS10', 'TLS11', 'TLS12', 'TLS13', 'MAX']
+      - tls_hana_ciphersuites_value | length == 0 or tls_hana_ciphersuites_value is match(tls_hana_cipher_pattern)
+    fail_msg: >-
+      Invalid values for SAP HANA: tls_hana_min_protocol_version ('{{ tls_hana_min_protocol_version }}') must be
+      TLS10, TLS11, TLS12 or TLS13, tls_hana_max_protocol_version ('{{ tls_hana_max_protocol_version }}') must be
+      TLS10, TLS11, TLS12, TLS13 or MAX, tls_hana_ciphersuites ('{{ tls_hana_ciphersuites }}') must be a cipher
+      suite string without flags, for example PFS:HIGH::EC_X25519:EC_P256:EC_HIGH
+    quiet:                             true
+  when:                                tls_include_hana | bool
+
+- name:                                "8.0 TLS cipher suites - Windows is not supported"
+  ansible.builtin.debug:
+    msg:                               "WARNING: The TLS cipher suites are only configured on Linux, skipping {{ inventory_hostname }}"
+  when:                                tls_windows_host | bool
+
+- name:                                "8.0 TLS cipher suites - End the play for Windows hosts"
+  ansible.builtin.meta:                end_host
+  when:                                tls_windows_host | bool
+
+- name:                                "8.0 TLS cipher suites - Configure the SAP Host Agent"
+  ansible.builtin.include_tasks:
+    file:                              8.0.1-host-agent.yaml
+    apply:
+      tags:
+        - 8.0.1-host-agent
+      become:                          true
+      become_user:                     root
+  when:                                tls_include_host_agent | bool
+
+- name:                                "8.0 TLS cipher suites - Preflight checks"
+  ansible.builtin.include_tasks:
+    file:                              8.0.2-preflight.yaml
+    apply:
+      tags:
+        - 8.0.2-preflight
+      become:                          true
+      become_user:                     root
+
+- name:                                "8.0 TLS cipher suites - Update the profiles"
+  ansible.builtin.include_tasks:
+    file:                              8.0.3-profiles.yaml
+    apply:
+      tags:
+        - 8.0.3-profiles
+      become:                          true
+      become_user:                     root
+
+- name:                                "8.0 TLS cipher suites - Restart the instances"
+  ansible.builtin.include_tasks:
+    file:                              8.0.4-restart.yaml
+    apply:
+      tags:
+        - 8.0.4-restart
+      become:                          true
+      become_user:                     root
+
+- name:                                "8.0 TLS cipher suites - Validate the activation"
+  ansible.builtin.include_tasks:
+    file:                              8.0.5-validate.yaml
+    apply:
+      tags:
+        - 8.0.5-validate
+      become:                          true
+      become_user:                     root
+
+...

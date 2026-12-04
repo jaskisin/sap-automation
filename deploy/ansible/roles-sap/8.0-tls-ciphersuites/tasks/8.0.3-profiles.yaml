@@ -1,0 +1,101 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# /*---------------------------------------------------------------------------8
+# |                                                                            |
+# |         TLS cipher suites - profile parameters                             |
+# |                                                                            |
+# |         The parameters are set in DEFAULT.PFL, existing entries in the     |
+# |         instance profiles are updated as they take precedence.             |
+# |         Changed profiles are backed up next to the original file.          |
+# |         The SAP HANA parameters are set in global.ini (8.0.3.1).           |
+# |                                                                            |
+# +------------------------------------4--------------------------------------*/
+
+---
+
+- name:                                "8.0.3 TLS cipher suites - Initialize the profile status"
+  ansible.builtin.set_fact:
+    tls_profiles_changed:              false
+    tls_profile_backups:               []
+    tls_hana_ini_changed:              false
+    tls_hana_ini_error:                ""
+    tls_hana_changed_hosts:            []
+    tls_hana_backups:                  []
+
+- name:                                "8.0.3 TLS cipher suites - Update the profiles"
+  when:                                tls_profile_editor
+  become:                              true
+  become_user:                         "{{ tls_sidadm }}"
+  block:
+    - name:                            "8.0.3 TLS cipher suites - Update the parameters in DEFAULT.PFL"
+      ansible.builtin.replace:
+        path:                          "{{ tls_profile_dir }}/DEFAULT.PFL"
+        regexp:                        '^[ \t]*{{ item.name | regex_escape }}[ \t]*=.*$'
+        replace:                       "{{ item.name }} = {{ item.value }}"
+        backup:                        true
+      loop:                            "{{ tls_parameters }}"
+      loop_control:
+        label:                         "{{ item.name }}"
+      register:                        tls_default_replace
+      throttle:                        1
+
+    - name:                            "8.0.3 TLS cipher suites - Add the parameters to DEFAULT.PFL"
+      ansible.builtin.lineinfile:
+        path:                          "{{ tls_profile_dir }}/DEFAULT.PFL"
+        regexp:                        '^[ \t]*{{ item.name | regex_escape }}[ \t]*='
+        line:                          "{{ item.name }} = {{ item.value }}"
+        backup:                        true
+      loop:                            "{{ tls_parameters }}"
+      loop_control:
+        label:                         "{{ item.name }}"
+      register:                        tls_default_lines
+      throttle:                        1
+
+    - name:                            "8.0.3 TLS cipher suites - Find the instance profiles"
+      ansible.builtin.find:
+        paths:                         "{{ tls_profile_dir }}"
+        patterns:                      '^{{ tls_sid }}_[A-Z]+[0-9]{2}_[A-Za-z0-9-]+$'
+        excludes:                      "{{ [] if (tls_include_web_dispatcher | bool) else ['^' ~ tls_sid ~ '_W[0-9]{2}_.*$'] }}"
+        use_regex:                     true
+        file_type:                     file
+      register:                        tls_instance_profiles
+
+    - name:                            "8.0.3 TLS cipher suites - Update the parameters in the instance profiles"
+      ansible.builtin.replace:
+        path:                          "{{ item.0 }}"
+        regexp:                        '^[ \t]*{{ item.1.name | regex_escape }}[ \t]*=.*$'
+        replace:                       "{{ item.1.name }} = {{ item.1.value }}"
+        backup:                        true
+      loop:                            "{{ tls_instance_profiles.files | map(attribute='path') | sort | product(tls_parameters) | list }}"
+      loop_control:
+        label:                         "{{ item.0 | basename }}: {{ item.1.name }}"
+      register:                        tls_instance_replace
+      throttle:                        1
+
+    # Every change creates a backup, the first backup of a profile has the content before this run
+    - name:                            "8.0.3 TLS cipher suites - Record the profile changes"
+      ansible.builtin.set_fact:
+        tls_profiles_changed:          "{{ tls_default_replace is changed or tls_default_lines is changed or tls_instance_replace is changed }}"
+        tls_profile_backups: >-
+          {%- set default_backups = ((tls_default_replace.results | map(attribute='backup_file', default='') | list)
+                                     + (tls_default_lines.results | map(attribute='backup', default='') | list)) | select | list -%}
+          {%- set backups = default_backups[:1] -%}
+          {%- for profile in tls_instance_profiles.files | map(attribute='path') | sort -%}
+          {%-   set profile_backups = tls_instance_replace.results | selectattr('item.0', 'equalto', profile)
+                                      | map(attribute='backup_file', default='') | select | list -%}
+          {%-   set _ = backups.extend(profile_backups[:1]) -%}
+          {%- endfor -%}
+          {{ backups }}
+
+# SAP HANA is only changed when no host of the SAP system failed so far
+- name:                                "8.0.3 TLS cipher suites - Update the SAP HANA parameters"
+  ansible.builtin.include_tasks:       8.0.3.1-hana-parameters.yaml
+  when:
+    - tls_scope_supported
+    - tls_scope == 'system'
+    - inventory_hostname == tls_hana_primary_host
+    - tls_hana_parameters | length > 0
+    - tls_scope_hosts | reject('in', ansible_play_hosts) | list | length == 0
+
+...

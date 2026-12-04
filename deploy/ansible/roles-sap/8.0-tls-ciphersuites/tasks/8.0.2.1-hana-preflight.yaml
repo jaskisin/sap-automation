@@ -1,0 +1,396 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# /*---------------------------------------------------------------------------8
+# |                                                                            |
+# |         TLS cipher suites - SAP HANA preflight checks                      |
+# |                                                                            |
+# |         Checks the SAP HANA hosts (<dbsid>adm, global.ini, version, system |
+# |         replication mode and scale-out landscape), determines the SAP HANA |
+# |         parameters, the sites and the coordinating host: the first host    |
+# |         of the system or the first host of the system replication primary  |
+# |         site. Before an automated restart with high availability, the      |
+# |         Pacemaker cluster and the system replication status are checked    |
+# |                                                                            |
+# +------------------------------------4--------------------------------------*/
+
+---
+
+- name:                                "8.0.2.1 TLS cipher suites - Initialize the SAP HANA facts"
+  ansible.builtin.set_fact:
+    tls_hana_user_exists:              false
+    tls_hana_version:                  ""
+    tls_hana_sps:                      -1
+    tls_hana_sr_mode:                  ""
+    tls_hana_actual_master:            ""
+    tls_hana_primary_host:             ""
+    tls_hana_secondary_hosts:          []
+    tls_hana_status_host:              ""
+    tls_hana_parameters:               []
+    tls_hana_blockers:                 []
+    tls_hana_change_pending:           false
+
+# Every site of SAP HANA system replication is a separate SAP HANA system with
+# its own global.ini. SDAF assigns the scale-out hosts alternately to SITE1 and
+# SITE2 (site in the inventory), without it the hosts are assigned the same way
+- name:                                "8.0.2.1 TLS cipher suites - Determine the SAP HANA sites"
+  ansible.builtin.set_fact:
+    tls_hana_site_hosts: >-
+      {%- set sites = {} -%}
+      {%- set groups = [] -%}
+      {%- if not (tls_hana_ha | bool) -%}
+      {%-   set _ = groups.append(tls_hana_hosts) -%}
+      {%- else -%}
+      {%-   set names = [] -%}
+      {%-   for host in tls_hana_hosts -%}
+      {%-     set _ = names.append(hostvars[host].site | default('', true) | string | upper) -%}
+      {%-   endfor -%}
+      {%-   if '' not in names and names | unique | list | length == 2 -%}
+      {%-     for name in names | unique -%}
+      {%-       set group = [] -%}
+      {%-       for host in tls_hana_hosts if (hostvars[host].site | default('', true) | string | upper) == name -%}
+      {%-         set _ = group.append(host) -%}
+      {%-       endfor -%}
+      {%-       set _ = groups.append(group) -%}
+      {%-     endfor -%}
+      {%-   else -%}
+      {%-     set _ = groups.extend([tls_hana_hosts[0::2], tls_hana_hosts[1::2]]) -%}
+      {%-   endif -%}
+      {%- endif -%}
+      {%- for group in groups if group | length > 0 -%}
+      {%-   set _ = sites.update({group[0]: group}) -%}
+      {%- endfor -%}
+      {{ sites }}
+
+- name:                                "8.0.2.1 TLS cipher suites - Check the SAP HANA host"
+  when:                                inventory_hostname in tls_hana_hosts
+  block:
+    - name:                            "8.0.2.1 TLS cipher suites - Check the <dbsid>adm user"
+      ansible.builtin.getent:
+        database:                      passwd
+        key:                           "{{ tls_hana_sidadm }}"
+        fail_key:                      false
+      when:                            tls_hana_sid | length > 0
+
+    - name:                            "8.0.2.1 TLS cipher suites - Record the <dbsid>adm user"
+      ansible.builtin.set_fact:
+        tls_hana_user_exists:          "{{ tls_hana_sid | length > 0 and ansible_facts.getent_passwd[tls_hana_sidadm] is not none }}"
+
+    - name:                            "8.0.2.1 TLS cipher suites - Check global.ini"
+      ansible.builtin.stat:
+        path:                          "{{ tls_hana_global_ini }}"
+        get_checksum:                  false
+        get_mime:                      false
+        get_attributes:                false
+      register:                        tls_hana_ini_stat
+      when:                            tls_hana_user_exists
+
+    - name:                            "8.0.2.1 TLS cipher suites - Read the SAP HANA state"
+      when:                            tls_hana_user_exists
+      become:                          true
+      become_user:                     "{{ tls_hana_sidadm }}"
+      block:
+        - name:                        "8.0.2.1 TLS cipher suites - Read the SAP HANA version"
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/timeout
+              - "120"
+              - "{{ tls_hana_shared_dir }}/HDB{{ tls_hana_nr }}/HDB"
+              - version
+          register:                    tls_hana_version_output
+          changed_when:                false
+          failed_when:                 false
+          check_mode:                  false
+
+        - name:                        "8.0.2.1 TLS cipher suites - Get the SAP HANA process list"
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/timeout
+              - "120"
+              - sapcontrol
+              - -nr
+              - "{{ tls_hana_nr }}"
+              - -function
+              - GetProcessList
+          environment:                 "{{ tls_hana_environment }}"
+          register:                    tls_hana_processes
+          changed_when:                false
+          failed_when:                 false
+          check_mode:                  false
+          when:                        tls_restart | bool
+
+        - name:                        "8.0.2.1 TLS cipher suites - Read the SAP HANA system replication state"
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/timeout
+              - "120"
+              - hdbnsutil
+              - -sr_state
+          environment:                 "{{ tls_hana_environment }}"
+          register:                    tls_hana_sr_state
+          changed_when:                false
+          failed_when:                 false
+          check_mode:                  false
+          when:
+            - tls_hana_ha | bool
+            - inventory_hostname in tls_hana_coordinators
+
+    # The landscape of a site is the same on all of its hosts
+    - name:                            "8.0.2.1 TLS cipher suites - Read the SAP HANA scale-out landscape"
+      ansible.builtin.command:
+        argv:                          "{{ tls_hana_landscape_command }}"
+      register:                        tls_hana_landscape
+      changed_when:                    false
+      failed_when:                     false
+      check_mode:                      false
+      when:
+        - tls_hana_user_exists
+        - tls_hana_scale_out | bool
+        - tls_restart | bool
+        - inventory_hostname in tls_hana_coordinators
+
+    - name:                            "8.0.2.1 TLS cipher suites - Parse the SAP HANA version and system replication mode"
+      ansible.builtin.set_fact:
+        tls_hana_version: >-
+          {{ (tls_hana_version_output.stdout | default(''))
+             | regex_search('version:\s+([0-9]+[.][0-9]+[.][0-9]+[0-9.]*)', '\1')
+             | default([''], true) | first }}
+        tls_hana_sr_mode: >-
+          {{ (tls_hana_sr_state.stdout | default(''))
+             | regex_search('^mode: *([a-z]+)', '\1', multiline=true)
+             | default([''], true) | first }}
+        tls_hana_actual_master:        "{{ tls_hana_landscape_master }}"
+      vars:
+        tls_hana_landscape_output:     "{{ tls_hana_landscape.stdout | default('') }}"
+
+    # 2.00.059.04 is SAP HANA 2.0 SPS 05
+    - name:                            "8.0.2.1 TLS cipher suites - Determine the SAP HANA support package stack"
+      ansible.builtin.set_fact:
+        tls_hana_sps: >-
+          {%- set parts = (tls_hana_version ~ '.0.0.0').split('.') -%}
+          {%- if tls_hana_version | length == 0 -%}-1
+          {%- elif (parts[0] | int) > 2 -%}99
+          {%- elif (parts[0] | int) == 2 -%}{{ (parts[2] | int) // 10 }}
+          {%- else -%}-1
+          {%- endif -%}
+
+    - name:                            "8.0.2.1 TLS cipher suites - Read global.ini"
+      ansible.builtin.slurp:
+        src:                           "{{ tls_hana_global_ini }}"
+      register:                        tls_hana_ini_content
+      when:                            tls_hana_ini_stat.stat.exists | default(false)
+
+    # The parameters are written in lowercase, other spellings would create
+    # a second entry for the same parameter
+    - name:                            "8.0.2.1 TLS cipher suites - Check global.ini for other spellings"
+      ansible.builtin.set_fact:
+        tls_hana_ini_conflicts: >-
+          {%- set ns = namespace(section='') -%}
+          {%- set conflicts = [] -%}
+          {%- for raw in (tls_hana_ini_content.content | default('') | b64decode).splitlines() -%}
+          {%-   set line = raw | trim -%}
+          {%-   if line is match('^\[.*\]$') -%}
+          {%-     set ns.section = line[1:-1] | trim -%}
+          {%-     if ns.section | lower == 'communication' and ns.section != 'communication' -%}
+          {%-       set _ = conflicts.append('section [' ~ ns.section ~ ']') -%}
+          {%-     endif -%}
+          {%-   elif ns.section | lower == 'communication' and '=' in line -%}
+          {%-     set key = line.split('=', 1) | first | trim -%}
+          {%-     if (key | lower) in tls_hana_parameter_names and key != (key | lower) -%}
+          {%-       set _ = conflicts.append(key) -%}
+          {%-     endif -%}
+          {%-   endif -%}
+          {%- endfor -%}
+          {{ conflicts | unique | list }}
+
+    # sslminprotocolversion accepts TLS11 and TLS12 as of SAP HANA 2.0 SPS 03
+    - name:                            "8.0.2.1 TLS cipher suites - Check the SAP HANA prerequisites"
+      ansible.builtin.set_fact:
+        tls_host_issues: >-
+          {%- set issues = tls_host_issues | list -%}
+          {%- if tls_hana_sid | length == 0 -%}
+          {%-   set _ = issues.append('SAP HANA: db_sid is not defined') -%}
+          {%- elif not tls_hana_user_exists -%}
+          {%-   set _ = issues.append('SAP HANA: user ' ~ tls_hana_sidadm ~ ' not found') -%}
+          {%- else -%}
+          {%-   if not (tls_hana_ini_stat.stat.exists | default(false)) -%}
+          {%-     set _ = issues.append('SAP HANA: ' ~ tls_hana_global_ini ~ ' not found') -%}
+          {%-   endif -%}
+          {%-   if tls_hana_version | length == 0 -%}
+          {%-     set _ = issues.append('SAP HANA: the version could not be determined (HDB version rc '
+                                        ~ (tls_hana_version_output.rc | default(-1)) ~ ')') -%}
+          {%-   elif (tls_hana_sps | int) < 3 -%}
+          {%-     set _ = issues.append('SAP HANA: version ' ~ tls_hana_version ~ ', SAP HANA 2.0 SPS 03 or higher is required') -%}
+          {%-   endif -%}
+          {%-   if (tls_restart | bool) and (tls_hana_processes.rc | default(-1)) != 3 -%}
+          {%-     set _ = issues.append('SAP HANA: instance ' ~ tls_hana_nr ~ ' is not running (sapcontrol GetProcessList rc '
+                                        ~ (tls_hana_processes.rc | default(-1)) ~ ')') -%}
+          {%-   endif -%}
+          {%-   if (tls_hana_ha | bool) and inventory_hostname in tls_hana_coordinators
+                   and tls_hana_sr_mode not in (['primary'] + tls_hana_secondary_modes) -%}
+          {%-     set _ = issues.append('SAP HANA: unexpected system replication mode ' ~ (tls_hana_sr_mode or 'unknown')
+                                        ~ ' (hdbnsutil -sr_state rc ' ~ (tls_hana_sr_state.rc | default(-1)) ~ ')') -%}
+          {%-   endif -%}
+          {%-   if tls_hana_landscape is defined and tls_hana_landscape is not skipped
+                   and (tls_hana_landscape.rc | default(-1)) not in tls_hana_landscape_ok_codes -%}
+          {%-     set _ = issues.append('SAP HANA: the scale-out landscape is not ok (landscapeHostConfiguration.py rc '
+                                        ~ (tls_hana_landscape.rc | default(-1)) ~ ')') -%}
+          {%-   endif -%}
+          {%-   if tls_hana_ini_conflicts | length > 0 -%}
+          {%-     set _ = issues.append('SAP HANA: change ' ~ (tls_hana_ini_conflicts | join(', ')) ~ ' in ' ~ tls_hana_global_ini
+                                        ~ ' to lowercase') -%}
+          {%-   endif -%}
+          {%- endif -%}
+          {{ issues }}
+
+# The coordinating host of the system or of the system replication primary
+# changes global.ini and restarts SAP HANA
+- name:                                "8.0.2.1 TLS cipher suites - Determine the SAP HANA primary"
+  ansible.builtin.set_fact:
+    tls_hana_primary_host: >-
+      {%- set active = tls_hana_coordinators | select('in', ansible_play_hosts) | list -%}
+      {%- set primaries = [] -%}
+      {%- for host in active -%}
+      {%-   if not (tls_hana_ha | bool) or hostvars[host].tls_hana_sr_mode | default('') == 'primary' -%}
+      {%-     set _ = primaries.append(host) -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {%- if (tls_hana_ha | bool) or (tls_hana_scale_out | bool) or (tls_hana_hosts | length == 1) -%}
+      {{-   primaries | first if primaries | length == 1 else '' -}}
+      {%- endif -%}
+    tls_hana_min_sps: >-
+      {{ tls_hana_hosts | select('in', ansible_play_hosts) | map('extract', hostvars, 'tls_hana_sps')
+         | map('int') | select('ge', 0) | min | default(-1) }}
+
+# The system replication status is read on the active master name server of
+# the primary, like the SAPHanaSR-ScaleOut resource agents do
+- name:                                "8.0.2.1 TLS cipher suites - Determine the SAP HANA secondary"
+  ansible.builtin.set_fact:
+    tls_hana_secondary_hosts: >-
+      {{ (tls_hana_coordinators | reject('equalto', tls_hana_primary_host) | list)
+         if ((tls_hana_ha | bool) and tls_hana_primary_host | length > 0) else [] }}
+    tls_hana_status_host: >-
+      {{ ((hostvars[tls_hana_primary_host].tls_hana_actual_master | default('', true)) or tls_hana_primary_host)
+         if tls_hana_primary_host | length > 0 else '' }}
+    tls_hana_max_capped: >-
+      {{ tls_hana_max_requested == 'TLS13' and tls_hana_max_explicit | length == 0 and (tls_hana_min_sps | int) < 7 }}
+
+# TLS 1.3 requires SAP HANA 2.0 SPS 07, a maximum derived from the flags is
+# lowered to TLS12 for older versions
+- name:                                "8.0.2.1 TLS cipher suites - Determine the SAP HANA parameters"
+  ansible.builtin.set_fact:
+    tls_hana_parameters: >-
+      {%- set parameters = [] -%}
+      {%- set max_version = 'TLS12' if (tls_hana_max_capped | bool) else tls_hana_max_requested -%}
+      {%- for name, value in [['sslminprotocolversion', tls_hana_min_requested],
+                              ['sslmaxprotocolversion', max_version],
+                              ['sslciphersuites', tls_hana_ciphersuites_value]] -%}
+      {%-   if value | length > 0 -%}
+      {%-     set _ = parameters.append({'name': name, 'value': value}) -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ parameters }}
+    tls_hana_blockers: >-
+      {%- set blockers = [] -%}
+      {%- set active = tls_hana_coordinators | select('in', ansible_play_hosts) | list -%}
+      {%- set min_version = tls_hana_min_requested -%}
+      {%- set max_version = 'TLS12' if (tls_hana_max_capped | bool) else tls_hana_max_requested -%}
+      {%- set min_sps = tls_hana_min_sps | int -%}
+      {%- if tls_hana_hosts | length > 0 -%}
+      {%-   if not (tls_hana_ha | bool) and not (tls_hana_scale_out | bool) and tls_hana_hosts | length != 1 -%}
+      {%-     set _ = blockers.append('SAP HANA: ' ~ (tls_hana_hosts | join(', '))
+                                    ~ ', only one host is supported without high availability') -%}
+      {%-   elif (tls_hana_ha | bool) and not (tls_hana_scale_out | bool) and tls_hana_hosts | length != 2 -%}
+      {%-     set _ = blockers.append('SAP HANA: ' ~ (tls_hana_hosts | join(', '))
+                                    ~ ', two hosts are required for system replication') -%}
+      {%-   elif (tls_hana_ha | bool) and tls_hana_coordinators | length != 2 -%}
+      {%-     set _ = blockers.append('SAP HANA: ' ~ (tls_hana_hosts | join(', '))
+                                    ~ ', two sites are required for system replication') -%}
+      {%-   elif (tls_hana_ha | bool) and active | length == 2 -%}
+      {%-     set modes = active | map('extract', hostvars, 'tls_hana_sr_mode') | list -%}
+      {%-     if modes | select('in', ['primary'] + tls_hana_secondary_modes) | list | length == 2
+                 and modes | select('equalto', 'primary') | list | length != 1 -%}
+      {%-       set _ = blockers.append('SAP HANA: system replication modes ' ~ (modes | join(', '))
+                                      ~ ', one primary and one secondary are required') -%}
+      {%-     endif -%}
+      {%-   endif -%}
+      {%-   if min_sps >= 3 and min_sps < 7 and 'TLS13' in [min_version, max_version] -%}
+      {%-     set _ = blockers.append('SAP HANA: TLS 1.3 requires SAP HANA 2.0 SPS 07 or higher') -%}
+      {%-   elif min_version | length > 0 and max_version | length > 0
+               and tls_hana_versions_ranked.index(min_version) > tls_hana_versions_ranked.index(max_version) -%}
+      {%-     set _ = blockers.append('SAP HANA: the minimum TLS version ' ~ min_version
+                                    ~ ' is higher than the maximum TLS version ' ~ max_version) -%}
+      {%-   endif -%}
+      {%- endif -%}
+      {{ blockers }}
+
+- name:                                "8.0.2.1 TLS cipher suites - Compare the SAP HANA parameters with global.ini"
+  community.general.ini_file:
+    path:                              "{{ tls_hana_global_ini }}"
+    section:                           communication
+    option:                            "{{ item.name }}"
+    value:                             "{{ item.value }}"
+    create:                            false
+    ignore_spaces:                     true
+  loop:                                "{{ tls_hana_parameters }}"
+  loop_control:
+    label:                             "{{ item.name }} = {{ item.value }}"
+  check_mode:                          true
+  diff:                                false
+  register:                            tls_hana_ini_check
+  when:
+    - inventory_hostname in tls_hana_hosts
+    - tls_hana_ini_stat.stat.exists | default(false)
+
+- name:                                "8.0.2.1 TLS cipher suites - Determine if global.ini differs"
+  ansible.builtin.set_fact:
+    tls_hana_change_pending: >-
+      {{ tls_hana_hosts | select('in', ansible_play_hosts) | map('extract', hostvars, 'tls_hana_ini_check')
+         | select('changed') | list | length > 0 }}
+
+# SAP HANA is restarted while the cluster is in maintenance mode, the cluster
+# must be healthy and SAP HANA system replication ACTIVE before
+- name:                                "8.0.2.1 TLS cipher suites - Check the cluster"
+  when:
+    - tls_hana_ha | bool
+    - tls_restart | bool
+    - inventory_hostname == tls_hana_primary_host
+    - tls_hana_parameters | length > 0
+    - (tls_hana_change_pending | bool) or (tls_force_restart | bool)
+  block:
+    - name:                            "8.0.2.1 TLS cipher suites - Read the cluster maintenance mode"
+      ansible.builtin.command:
+        argv:                          "{{ tls_hana_maintenance_command + ['--query', '--quiet', '--default', 'false'] }}"
+      register:                        tls_hana_maintenance_state
+      changed_when:                    false
+      failed_when:                     false
+      check_mode:                      false
+
+    # delegate_to is templated before the conditions are evaluated, on every
+    # host, tls_hana_status_host is empty without an SAP HANA primary
+    - name:                            "8.0.2.1 TLS cipher suites - Read the SAP HANA system replication status"
+      ansible.builtin.command:
+        argv:                          "{{ tls_hana_sr_status_command }}"
+      delegate_to:                     "{{ tls_hana_status_host or inventory_hostname }}"
+      register:                        tls_hana_sr_status
+      changed_when:                    false
+      failed_when:                     false
+      check_mode:                      false
+
+    - name:                            "8.0.2.1 TLS cipher suites - Evaluate the cluster and system replication"
+      ansible.builtin.set_fact:
+        tls_host_issues: >-
+          {%- set issues = tls_host_issues | list -%}
+          {%- if tls_hana_maintenance_state.rc != 0 -%}
+          {%-   set _ = issues.append('SAP HANA: the Pacemaker cluster is not available (crm_attribute rc '
+                                      ~ tls_hana_maintenance_state.rc ~ ')') -%}
+          {%- elif (tls_hana_maintenance_state.stdout | default('') | trim | lower) in ['true', 'on', 'yes', 'y', '1'] -%}
+          {%-   set _ = issues.append('SAP HANA: the Pacemaker cluster is in maintenance mode') -%}
+          {%- endif -%}
+          {%- if tls_hana_sr_status.rc != 15 and tls_hana_sr_active_text not in (tls_hana_sr_status.stdout | default('')) -%}
+          {%-   set _ = issues.append('SAP HANA: system replication is not ACTIVE (systemReplicationStatus.py rc '
+                                      ~ tls_hana_sr_status.rc ~ ')') -%}
+          {%- endif -%}
+          {{ issues }}
+
+...

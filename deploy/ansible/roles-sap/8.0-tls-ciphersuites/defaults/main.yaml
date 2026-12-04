@@ -1,0 +1,60 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# /*---------------------------------------------------------------------------8
+# |                                                                            |
+# |         TLS cipher suites - default values                                 |
+# |                                                                            |
+# +------------------------------------4--------------------------------------*/
+
+---
+
+# Values of the profile parameters ssl/ciphersuites (inbound, server) and
+# ssl/client_ciphersuites (outbound, client), any values can be used, see the
+# readme and SAP Note 3346659. The defaults enable TLS 1.3 in addition to
+# TLS 1.2 for inbound and TLS 1.0 - TLS 1.3 for outbound connections
+tls_server_ciphersuites:               "1569:PFS:HIGH::EC_X25519:EC_P256:EC_HIGH"
+tls_client_ciphersuites:               "1174:PFS:HIGH::EC_X25519:EC_P256:EC_HIGH"
+
+# Only checked when a value enables TLS 1.3 (1024): TLS 1.3 requires SAP kernel
+# release 793 or higher (SAP Note 3318423), the kernel disables TLS 1.3 when
+# CommonCryptoLib is older than 8.5.53
+tls_min_kernel_release:                793
+tls_min_ccl_version:                   "8.5.53"
+tls_skip_prerequisite_check:           false
+
+# Also configure the SAP Web Dispatcher instances in the <SID>_WEB group
+tls_include_web_dispatcher:            true
+
+# Also configure the SAP Host Agent (/usr/sap/hostctrl/exe/host_profile) on
+# all hosts. SAP Host Agent does not support TLS 1.3 (it runs with SAP kernel
+# 7.22, TLS 1.3 requires SAP kernel release 793), empty values use the values
+# above without the TLS 1.3 flag (1024)
+tls_include_host_agent:                true
+tls_host_agent_server_ciphersuites:    ""
+tls_host_agent_client_ciphersuites:    ""
+
+# Also configure SAP HANA (global.ini, section communication) on the database
+# hosts, including scale-out and both sites of SAP HANA system replication.
+# Empty values are derived from tls_server_ciphersuites, see the readme
+tls_include_hana:                      true
+tls_hana_min_protocol_version:         ""
+tls_hana_max_protocol_version:         ""
+tls_hana_ciphersuites:                 ""
+
+# Restart the components to activate changed parameters: the SAP Host Agent
+# first, one host at a time, then in one downtime window the SAP Web Dispatcher
+# instances, the SAP system (sapcontrol StopSystem/StartSystem ALL) and SAP
+# HANA, stopped in this order and started in the reverse order. The Pacemaker
+# cluster of SAP HANA system replication is in maintenance mode while SAP HANA
+# is restarted
+tls_restart:                           true
+tls_force_restart:                     false
+tls_restart_timeout:                   1800
+tls_restart_poll_interval:             30
+
+# Fail the play when a value enables TLS 1.3 and the SAP developer traces show
+# that the SAP kernel disabled it after the activation
+tls_fail_on_validation_error:          true
+
+...

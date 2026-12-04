@@ -1,0 +1,636 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# /*---------------------------------------------------------------------------8
+# |                                                                            |
+# |         TLS cipher suites - activation                                     |
+# |                                                                            |
+# |         One downtime window: the SAP Web Dispatcher instances are          |
+# |         stopped with sapcontrol StopWait, the SAP system with StopSystem   |
+# |         ALL from the PAS host and SAP HANA when global.ini was changed.    |
+# |         They are started in the reverse order: SAP HANA, the SAP system    |
+# |         with StartSystem ALL and the SAP Web Dispatcher instances with     |
+# |         StartWait. Failures are reported at the end, after the stopped     |
+# |         components were started again                                      |
+# |                                                                            |
+# +------------------------------------4--------------------------------------*/
+
+---
+
+- name:                                "8.0.4 TLS cipher suites - Check for changes in the scope"
+  ansible.builtin.set_fact:
+    tls_scope_changed:                 "{{ tls_scope_hosts | select('in', ansible_play_hosts) | map('extract', hostvars, 'tls_profiles_changed') | select | list | length > 0 }}"
+    tls_hana_changed: >-
+      {{ tls_scope == 'system' and tls_hana_primary_host | length > 0
+         and (hostvars[tls_hana_primary_host].tls_hana_ini_changed | default(false) | bool) }}
+    tls_restarted:                     false
+    tls_webdisp_restarted:             false
+    tls_system_stopped:                false
+    tls_hana_restart_attempted:        false
+    tls_hana_restarted:                false
+    tls_hana_available:                false
+    tls_hana_maintenance:              false
+    tls_hana_reconfig_results:         []
+    tls_restart_errors:                []
+
+- name:                                "8.0.4 TLS cipher suites - Determine if a restart is required"
+  ansible.builtin.set_fact:
+    tls_restart_required:              "{{ (tls_restart | bool) and tls_scope_supported and (tls_scope_changed or (tls_force_restart | bool)) }}"
+    tls_hana_restart_required: >-
+      {{ (tls_restart | bool) and tls_scope_supported and tls_scope == 'system' and tls_hana_primary_host | length > 0
+         and tls_hana_parameters | length > 0 and (tls_hana_changed or (tls_force_restart | bool)) }}
+
+- name:                                "8.0.4 TLS cipher suites - Restart in check mode"
+  ansible.builtin.debug:
+    msg: >-
+      {{ (['Check mode: the ' ~ tls_scope_name ~ ' would be restarted to activate the TLS profile parameters']
+          if tls_restart_required else [])
+         + (['Check mode: SAP HANA ' ~ tls_hana_sid ~ ' would be restarted to activate the SAP HANA parameters'
+             ~ ((', the ' ~ tls_scope_name ~ ' would be stopped') if tls_primary_host | length > 0 else '')
+             ~ (', the Pacemaker cluster would be in maintenance mode' if (tls_hana_ha | bool) else '')]
+            if tls_hana_restart_required else []) }}
+  when:
+    - ansible_check_mode
+    - tls_restart_required or tls_hana_restart_required
+    - inventory_hostname == (tls_scope_hosts | select('in', ansible_play_hosts) | first | default(''))
+
+# All SAP Web Dispatcher instances are stopped at the same time, an instance
+# with the SID of the SAP system before StopSystem ALL. Nothing is stopped
+# when a host in the scope failed in this run
+- name:                                "8.0.4 TLS cipher suites - Stop the Web Dispatcher instance"
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/timeout
+      - "{{ (tls_restart_timeout | int) + 60 }}"
+      - sapcontrol
+      - -nr
+      - "{{ tls_webdisp_nr }}"
+      - -function
+      - StopWait
+      - "{{ tls_restart_timeout | int }}"
+      - "{{ tls_restart_delay }}"
+  become:                              true
+  become_user:                         "{{ tls_sidadm }}"
+  environment:                         "{{ tls_environment }}"
+  register:                            tls_webdisp_stop
+  failed_when:                         false
+  when:
+    - not ansible_check_mode
+    - tls_webdisp_nr | length > 0
+    - tls_restart_required
+    - tls_scope_hosts | reject('in', ansible_play_hosts) | list | length == 0
+
+# The SAP system is also stopped when only SAP HANA is restarted. Nothing is
+# stopped when a host of the SAP system failed in this run
+- name:                                "8.0.4 TLS cipher suites - Stop the system"
+  when:
+    - not ansible_check_mode
+    - tls_restart_required or tls_hana_restart_required
+    - tls_scope == 'system'
+    - inventory_hostname == tls_primary_host
+    - tls_scope_hosts | reject('in', ansible_play_hosts) | list | length == 0
+  become:                              true
+  become_user:                         "{{ tls_sidadm }}"
+  environment:                         "{{ tls_environment }}"
+  block:
+    - name:                            "8.0.4 TLS cipher suites - Stop the system with StopSystem ALL"
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/timeout
+          - "300"
+          - sapcontrol
+          - -nr
+          - "{{ tls_instance_number }}"
+          - -function
+          - StopSystem
+          - ALL
+      register:                        tls_stop_system
+      failed_when:                     tls_stop_system.rc != 0
+
+    # The task fails when the retries are exhausted, with failed_when: false
+    # it would succeed
+    - name:                            "8.0.4 TLS cipher suites - Wait until the system is stopped"
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/timeout
+          - "120"
+          - sapcontrol
+          - -nr
+          - "{{ tls_instance_number }}"
+          - -function
+          - GetSystemInstanceList
+      register:                        tls_gsil
+      changed_when:                    false
+      failed_when:                     tls_instance_statuses | length == 0 or tls_instance_statuses | difference(['GRAY']) | length > 0
+      until:                           tls_gsil is not failed
+      retries:                         "{{ tls_restart_retries }}"
+      delay:                           "{{ tls_restart_delay }}"
+
+    - name:                            "8.0.4 TLS cipher suites - Record the stop"
+      ansible.builtin.set_fact:
+        tls_system_stopped:            true
+
+  rescue:
+    - name:                            "8.0.4 TLS cipher suites - Start the system after the failed stop"
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/timeout
+          - "300"
+          - sapcontrol
+          - -nr
+          - "{{ tls_instance_number }}"
+          - -function
+          - StartSystem
+          - ALL
+      failed_when:                     false
+
+    - name:                            "8.0.4 TLS cipher suites - Wait until the system is started after the failed stop"
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/timeout
+          - "120"
+          - sapcontrol
+          - -nr
+          - "{{ tls_instance_number }}"
+          - -function
+          - GetSystemInstanceList
+      register:                        tls_gsil
+      changed_when:                    false
+      failed_when:                     false
+      until:
+        - tls_instance_statuses | length > 0
+        - tls_instance_statuses | difference(['GREEN']) | length == 0
+      retries:                         "{{ tls_restart_retries }}"
+      delay:                           "{{ tls_restart_delay }}"
+      ignore_errors:                   true
+
+    - name:                            "8.0.4 TLS cipher suites - Record the failed stop of the system"
+      ansible.builtin.set_fact:
+        tls_restart_errors:            "{{ tls_restart_errors + [tls_error] }}"
+      vars:
+        tls_error: >-
+          Stopping the {{ tls_scope_name }} failed in '{{ ansible_failed_task.name | default('unknown') }}',
+          StartSystem ALL was run again{{ ' and SAP HANA was not restarted' if tls_hana_restart_required else '' }}.
+          Backups of the changed files: {{ tls_system_backups | join(', ') | default('none', true) }}.
+          Current state of the SAP instances: {{ tls_instance_lines | join('; ') | default('unknown', true) }}
+
+# SAP HANA is restarted on the coordinating SAP HANA host while the SAP system
+# is stopped, with StopSystem HDB and StartSystem HDB on all hosts of a
+# scale-out system. With system replication, the Pacemaker cluster is in
+# maintenance mode during the restart, the secondary site is stopped before
+# and started after the primary site, and the maintenance mode is only ended
+# when system replication is ACTIVE again
+- name:                                "8.0.4 TLS cipher suites - Restart SAP HANA"
+  when:
+    - not ansible_check_mode
+    - tls_hana_restart_required
+    - inventory_hostname == tls_hana_primary_host
+    - tls_primary_host | length == 0 or (hostvars[tls_primary_host].tls_system_stopped | default(false) | bool)
+    - tls_scope_hosts | reject('in', ansible_play_hosts) | list | length == 0
+  block:
+    # Set before the maintenance mode, a failure is reported with the steps to end it
+    - name:                            "8.0.4 TLS cipher suites - Record the restart attempt"
+      ansible.builtin.set_fact:
+        tls_hana_restart_attempted:    true
+        tls_hana_maintenance:          "{{ tls_hana_ha | bool }}"
+
+    # The cluster does not monitor, start or stop resources in maintenance mode
+    - name:                            "8.0.4 TLS cipher suites - Put the cluster into maintenance mode"
+      ansible.builtin.command:
+        argv:                          "{{ tls_hana_maintenance_command + ['--update', 'true'] }}"
+      when:                            tls_hana_ha | bool
+
+    - name:                            "8.0.4 TLS cipher suites - Wait until the cluster is idle"
+      ansible.builtin.command:
+        argv:                          "{{ tls_hana_cluster_wait_command }}"
+      changed_when:                    false
+      when:                            tls_hana_ha | bool
+
+    # StopSystem HDB and StartSystem HDB return immediately, the waits fail when
+    # the retries are exhausted, with failed_when: false they would succeed
+    - name:                            "8.0.4 TLS cipher suites - Stop and start SAP HANA"
+      become:                          true
+      become_user:                     "{{ tls_hana_sidadm }}"
+      environment:                     "{{ tls_hana_environment }}"
+      block:
+        - name:                        "8.0.4 TLS cipher suites - Stop SAP HANA on the secondary site"
+          ansible.builtin.command:
+            argv:                      "{{ tls_hana_sapcontrol + ['StopSystem', 'HDB'] }}"
+          delegate_to:                 "{{ item }}"
+          vars:
+            tls_hana_target_host:      "{{ item }}"
+          loop:                        "{{ tls_hana_secondary_hosts }}"
+
+        - name:                        "8.0.4 TLS cipher suites - Wait until SAP HANA is stopped on the secondary site"
+          ansible.builtin.command:
+            argv:                      "{{ tls_hana_sapcontrol + ['GetSystemInstanceList'] }}"
+          delegate_to:                 "{{ item }}"
+          vars:
+            tls_hana_target_host:      "{{ item }}"
+          loop:                        "{{ tls_hana_secondary_hosts }}"
+          register:                    tls_hana_gsil
+          changed_when:                false
+          failed_when:                 tls_hana_instance_statuses | length == 0 or tls_hana_instance_statuses | difference(['GRAY']) | length > 0
+          until:                       tls_hana_gsil is not failed
+          retries:                     "{{ tls_restart_retries }}"
+          delay:                       "{{ tls_restart_delay }}"
+
+        - name:                        "8.0.4 TLS cipher suites - Stop SAP HANA on the primary site"
+          ansible.builtin.command:
+            argv:                      "{{ tls_hana_sapcontrol + ['StopSystem', 'HDB'] }}"
+
+        - name:                        "8.0.4 TLS cipher suites - Wait until SAP HANA is stopped on the primary site"
+          ansible.builtin.command:
+            argv:                      "{{ tls_hana_sapcontrol + ['GetSystemInstanceList'] }}"
+          register:                    tls_hana_gsil
+          changed_when:                false
+          failed_when:                 tls_hana_instance_statuses | length == 0 or tls_hana_instance_statuses | difference(['GRAY']) | length > 0
+          until:                       tls_hana_gsil is not failed
+          retries:                     "{{ tls_restart_retries }}"
+          delay:                       "{{ tls_restart_delay }}"
+
+        - name:                        "8.0.4 TLS cipher suites - Start SAP HANA on the primary site"
+          ansible.builtin.command:
+            argv:                      "{{ tls_hana_sapcontrol + ['StartSystem', 'HDB'] }}"
+
+        - name:                        "8.0.4 TLS cipher suites - Wait until SAP HANA is started on the primary site"
+          ansible.builtin.command:
+            argv:                      "{{ tls_hana_sapcontrol + ['GetSystemInstanceList'] }}"
+          register:                    tls_hana_gsil
+          changed_when:                false
+          failed_when:                 tls_hana_instance_statuses | length == 0 or tls_hana_instance_statuses | difference(['GREEN']) | length > 0
+          until:                       tls_hana_gsil is not failed
+          retries:                     "{{ tls_restart_retries }}"
+          delay:                       "{{ tls_restart_delay }}"
+
+        - name:                        "8.0.4 TLS cipher suites - Start SAP HANA on the secondary site"
+          ansible.builtin.command:
+            argv:                      "{{ tls_hana_sapcontrol + ['StartSystem', 'HDB'] }}"
+          delegate_to:                 "{{ item }}"
+          vars:
+            tls_hana_target_host:      "{{ item }}"
+          loop:                        "{{ tls_hana_secondary_hosts }}"
+
+        - name:                        "8.0.4 TLS cipher suites - Wait until SAP HANA is started on the secondary site"
+          ansible.builtin.command:
+            argv:                      "{{ tls_hana_sapcontrol + ['GetSystemInstanceList'] }}"
+          delegate_to:                 "{{ item }}"
+          vars:
+            tls_hana_target_host:      "{{ item }}"
+          loop:                        "{{ tls_hana_secondary_hosts }}"
+          register:                    tls_hana_gsil
+          changed_when:                false
+          failed_when:                 tls_hana_instance_statuses | length == 0 or tls_hana_instance_statuses | difference(['GREEN']) | length > 0
+          until:                       tls_hana_gsil is not failed
+          retries:                     "{{ tls_restart_retries }}"
+          delay:                       "{{ tls_restart_delay }}"
+
+    # The services of all hosts must have their roles again, the active master
+    # name server can be on another host after the restart
+    - name:                            "8.0.4 TLS cipher suites - Wait until the SAP HANA scale-out landscape is ok"
+      ansible.builtin.command:
+        argv:                          "{{ tls_hana_landscape_command }}"
+      delegate_to:                     "{{ item }}"
+      loop:                            "{{ [inventory_hostname] + tls_hana_secondary_hosts }}"
+      register:                        tls_hana_landscape_wait
+      changed_when:                    false
+      failed_when:                     (tls_hana_landscape_wait.rc | default(-1)) not in tls_hana_landscape_ok_codes
+      until:                           tls_hana_landscape_wait is not failed
+      retries:                         "{{ tls_restart_retries }}"
+      delay:                           "{{ tls_restart_delay }}"
+      when:                            tls_hana_scale_out | bool
+
+    - name:                            "8.0.4 TLS cipher suites - Determine the master name server of the primary site"
+      ansible.builtin.set_fact:
+        tls_hana_status_host:          "{{ tls_hana_landscape_master or inventory_hostname }}"
+      vars:
+        tls_hana_landscape_output:     "{{ tls_hana_landscape_wait.results[0].stdout | default('') }}"
+      when:
+        - tls_hana_ha | bool
+        - tls_hana_scale_out | bool
+
+    # delegate_to is templated before the conditions, also on the other hosts
+    - name:                            "8.0.4 TLS cipher suites - Wait until SAP HANA system replication is ACTIVE"
+      ansible.builtin.command:
+        argv:                          "{{ tls_hana_sr_status_command }}"
+      delegate_to:                     "{{ tls_hana_status_host or inventory_hostname }}"
+      register:                        tls_hana_sr_wait
+      changed_when:                    false
+      failed_when:                     tls_hana_sr_wait.rc != 15 and tls_hana_sr_active_text not in (tls_hana_sr_wait.stdout | default(''))
+      until:                           tls_hana_sr_wait is not failed
+      retries:                         "{{ tls_restart_retries }}"
+      delay:                           "{{ tls_restart_delay }}"
+      when:                            tls_hana_ha | bool
+
+    # The cluster checks the current state of the resources before the
+    # maintenance mode is ended
+    - name:                            "8.0.4 TLS cipher suites - Refresh the cluster resources"
+      ansible.builtin.command:
+        argv:                          ['/usr/sbin/crm_resource', '--refresh']
+      when:                            tls_hana_ha | bool
+
+    - name:                            "8.0.4 TLS cipher suites - Wait until the cluster resources are refreshed"
+      ansible.builtin.command:
+        argv:                          "{{ tls_hana_cluster_wait_command }}"
+      changed_when:                    false
+      when:                            tls_hana_ha | bool
+
+    - name:                            "8.0.4 TLS cipher suites - End the maintenance mode of the cluster"
+      ansible.builtin.command:
+        argv:                          "{{ tls_hana_maintenance_command + ['--update', 'false'] }}"
+      when:                            tls_hana_ha | bool
+
+    - name:                            "8.0.4 TLS cipher suites - Record the restart of SAP HANA"
+      ansible.builtin.set_fact:
+        tls_hana_maintenance:          false
+        tls_hana_restarted:            true
+        tls_hana_available:            true
+
+  rescue:
+    - name:                            "8.0.4 TLS cipher suites - Start SAP HANA after the failure"
+      become:                          true
+      become_user:                     "{{ tls_hana_sidadm }}"
+      environment:                     "{{ tls_hana_environment }}"
+      block:
+        - name:                        "8.0.4 TLS cipher suites - Start SAP HANA on the primary site after the failure"
+          ansible.builtin.command:
+            argv:                      "{{ tls_hana_sapcontrol + ['StartSystem', 'HDB'] }}"
+          failed_when:                 false
+
+        - name:                        "8.0.4 TLS cipher suites - Wait until SAP HANA is started on the primary site after the failure"
+          ansible.builtin.command:
+            argv:                      "{{ tls_hana_sapcontrol + ['GetSystemInstanceList'] }}"
+          register:                    tls_hana_gsil
+          changed_when:                false
+          failed_when:                 false
+          until:
+            - tls_hana_instance_statuses | length > 0
+            - tls_hana_instance_statuses | difference(['GREEN']) | length == 0
+          retries:                     "{{ tls_restart_retries }}"
+          delay:                       "{{ tls_restart_delay }}"
+          ignore_errors:               true
+
+        # The secondary site is only started when the primary site is running
+        - name:                        "8.0.4 TLS cipher suites - Start SAP HANA on the secondary site after the failure"
+          ansible.builtin.command:
+            argv:                      "{{ tls_hana_sapcontrol + ['StartSystem', 'HDB'] }}"
+          delegate_to:                 "{{ item }}"
+          vars:
+            tls_hana_target_host:      "{{ item }}"
+          loop:                        "{{ tls_hana_secondary_hosts }}"
+          failed_when:                 false
+          when:
+            - tls_hana_instance_statuses | length > 0
+            - tls_hana_instance_statuses | difference(['GREEN']) | length == 0
+
+    - name:                            "8.0.4 TLS cipher suites - Record if SAP HANA is available"
+      ansible.builtin.set_fact:
+        tls_hana_available:            "{{ tls_hana_instance_statuses | length > 0 and tls_hana_instance_statuses | difference(['GREEN']) | length == 0 }}"
+
+    # The maintenance mode is not ended automatically, it must only be ended
+    # when SAP HANA system replication is ACTIVE. The waits for the SAP HANA
+    # instances fail with rc 0, their state is part of the message
+    - name:                            "8.0.4 TLS cipher suites - Record the failed restart of SAP HANA"
+      ansible.builtin.set_fact:
+        tls_restart_errors:            "{{ tls_restart_errors + [tls_error] }}"
+      vars:
+        tls_error: >-
+          {%- set result = ansible_failed_result | default({}) -%}
+          {%- set failures = (result.results | default([]) | select('failed') | list) if result.results is defined else [result] -%}
+          {%- set codes = failures | map(attribute='rc', default='unknown') | list -%}
+          {%- set instances = [] -%}
+          {%- for failure in failures -%}
+          {%-   set _ = instances.extend(failure.stdout_lines | default([]) | select('match', tls_instance_status_pattern) | list) -%}
+          {%- endfor -%}
+          {%- set cluster = ('The Pacemaker cluster may be in maintenance mode: once SAP HANA system replication is ACTIVE, run '
+                             ~ 'crm_resource --refresh and crm_attribute --type crm_config --name maintenance-mode --update false. ')
+                            if (tls_hana_maintenance | bool) else '' -%}
+          The restart of SAP HANA {{ tls_hana_sid }} failed in '{{ ansible_failed_task.name | default('unknown') }}'
+          (rc {{ codes | join(', ') | default('unknown', true) }}{{ (', SAP HANA instances: ' ~ (instances | join('; '))) if instances | length > 0 else '' }}),
+          SAP HANA is {{ 'running' if (tls_hana_available | bool) else 'not running' }}
+          on {{ ('the primary site ' if (tls_hana_ha | bool) else '') ~ (tls_hana_site_hosts[inventory_hostname] | default([inventory_hostname]) | join(', ')) }}.
+          {{ cluster }}The SAP HANA parameters are set in global.ini, backups: {{ tls_hana_backups | join(', ') | default('none', true) }}
+
+# Only a warning, SAP HANA is running and the maintenance mode is ended
+- name:                                "8.0.4 TLS cipher suites - Wait until the cluster is idle after the maintenance mode"
+  ansible.builtin.command:
+    argv:                              "{{ tls_hana_cluster_wait_command }}"
+  register:                            tls_hana_cluster_idle
+  changed_when:                        false
+  failed_when:                         false
+  when:
+    - inventory_hostname == tls_hana_primary_host
+    - tls_hana_ha | bool
+    - tls_hana_restarted | bool
+
+- name:                                "8.0.4 TLS cipher suites - Cluster not idle"
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: The Pacemaker cluster is not idle after the restart of SAP HANA {{ tls_hana_sid }}
+      (crm_resource --wait rc {{ tls_hana_cluster_idle.rc }}), check the status of the cluster
+  when:
+    - tls_hana_cluster_idle is not skipped
+    - tls_hana_cluster_idle.rc != 0
+
+# The SAP system is not started when SAP HANA is not running after a failed
+# restart, or when the SAP HANA host failed during the restart
+- name:                                "8.0.4 TLS cipher suites - Check that SAP HANA is available"
+  ansible.builtin.set_fact:
+    tls_start_allowed: >-
+      {{ tls_hana_primary_host | length == 0
+         or not (hostvars[tls_hana_primary_host].tls_hana_restart_attempted | default(false) | bool)
+         or (hostvars[tls_hana_primary_host].tls_hana_available | default(false) | bool) }}
+  when:                                tls_system_stopped | bool
+
+- name:                                "8.0.4 TLS cipher suites - Record that SAP HANA is not available"
+  ansible.builtin.set_fact:
+    tls_restart_errors:                "{{ tls_restart_errors + [tls_error] }}"
+  vars:
+    tls_error: >-
+      The {{ tls_scope_name }} is stopped and was not started again, the restart of SAP HANA {{ tls_hana_sid }}
+      on {{ tls_hana_primary_host }} did not complete. {{ tls_hana_check_hint }}
+      Then start the SAP system as {{ tls_sidadm }} with sapcontrol -nr {{ tls_instance_number }} -function StartSystem ALL.
+      Backups of the changed files: {{ tls_system_backups | join(', ') | default('none', true) }}
+    tls_hana_check_hint: >-
+      {{ 'Check SAP HANA, its system replication and the maintenance mode of the Pacemaker cluster.'
+         if (tls_hana_ha | bool) else 'Check SAP HANA.' }}
+  when:
+    - tls_system_stopped | bool
+    - not (tls_start_allowed | bool)
+
+- name:                                "8.0.4 TLS cipher suites - Start the system"
+  when:
+    - tls_system_stopped | bool
+    - tls_start_allowed | bool
+  become:                              true
+  become_user:                         "{{ tls_sidadm }}"
+  environment:                         "{{ tls_environment }}"
+  block:
+    - name:                            "8.0.4 TLS cipher suites - Start the system with StartSystem ALL"
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/timeout
+          - "300"
+          - sapcontrol
+          - -nr
+          - "{{ tls_instance_number }}"
+          - -function
+          - StartSystem
+          - ALL
+      register:                        tls_start_system
+      failed_when:                     tls_start_system.rc != 0
+
+    - name:                            "8.0.4 TLS cipher suites - Wait until the system is started"
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/timeout
+          - "120"
+          - sapcontrol
+          - -nr
+          - "{{ tls_instance_number }}"
+          - -function
+          - GetSystemInstanceList
+      register:                        tls_gsil
+      changed_when:                    false
+      failed_when:                     tls_instance_statuses | length == 0 or tls_instance_statuses | difference(['GREEN']) | length > 0
+      until:                           tls_gsil is not failed
+      retries:                         "{{ tls_restart_retries }}"
+      delay:                           "{{ tls_restart_delay }}"
+
+    - name:                            "8.0.4 TLS cipher suites - Record the restart"
+      ansible.builtin.set_fact:
+        tls_restarted:                 true
+
+  rescue:
+    - name:                            "8.0.4 TLS cipher suites - Start the system again after the failure"
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/timeout
+          - "300"
+          - sapcontrol
+          - -nr
+          - "{{ tls_instance_number }}"
+          - -function
+          - StartSystem
+          - ALL
+      failed_when:                     false
+
+    - name:                            "8.0.4 TLS cipher suites - Wait until the system is started after the failure"
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/timeout
+          - "120"
+          - sapcontrol
+          - -nr
+          - "{{ tls_instance_number }}"
+          - -function
+          - GetSystemInstanceList
+      register:                        tls_gsil
+      changed_when:                    false
+      failed_when:                     false
+      until:
+        - tls_instance_statuses | length > 0
+        - tls_instance_statuses | difference(['GREEN']) | length == 0
+      retries:                         "{{ tls_restart_retries }}"
+      delay:                           "{{ tls_restart_delay }}"
+      ignore_errors:                   true
+
+    - name:                            "8.0.4 TLS cipher suites - Record the failed start of the system"
+      ansible.builtin.set_fact:
+        tls_restart_errors:            "{{ tls_restart_errors + [tls_error] }}"
+      vars:
+        tls_error: >-
+          Starting the {{ tls_scope_name }} failed in '{{ ansible_failed_task.name | default('unknown') }}'.
+          Backups of the changed files: {{ tls_system_backups | join(', ') | default('none', true) }}.
+          Current state of the SAP instances: {{ tls_instance_lines | join('; ') | default('unknown', true) }}
+
+# Also started after a failure, to not leave the instance down
+- name:                                "8.0.4 TLS cipher suites - Start the Web Dispatcher instance"
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/timeout
+      - "{{ (tls_restart_timeout | int) + 60 }}"
+      - sapcontrol
+      - -nr
+      - "{{ tls_webdisp_nr }}"
+      - -function
+      - StartWait
+      - "{{ tls_restart_timeout | int }}"
+      - "{{ tls_restart_delay }}"
+  become:                              true
+  become_user:                         "{{ tls_sidadm }}"
+  environment:                         "{{ tls_environment }}"
+  register:                            tls_webdisp_start
+  failed_when:                         false
+  when:                                tls_webdisp_stop is not skipped
+
+- name:                                "8.0.4 TLS cipher suites - Record the restart of the Web Dispatcher instance"
+  ansible.builtin.set_fact:
+    tls_webdisp_restarted:             "{{ tls_webdisp_stop.rc == 0 and tls_webdisp_start.rc == 0 }}"
+  when:                                tls_webdisp_stop is not skipped
+
+- name:                                "8.0.4 TLS cipher suites - Record the failed restart of the Web Dispatcher instance"
+  ansible.builtin.set_fact:
+    tls_restart_errors:                "{{ tls_restart_errors + [tls_error] }}"
+  vars:
+    tls_error: >-
+      The restart of the SAP Web Dispatcher instance {{ tls_webdisp_nr }} failed.
+      StopWait (rc {{ tls_webdisp_stop.rc }}): {{ tls_webdisp_stop.stdout_lines | default([]) | last | default('no output', true) }}.
+      StartWait (rc {{ tls_webdisp_start.rc }}): {{ tls_webdisp_start.stdout_lines | default([]) | last | default('no output', true) }}.
+      The TLS profile parameters are already changed
+  when:
+    - tls_webdisp_stop is not skipped
+    - not (tls_webdisp_restarted | bool)
+
+# Without a restart, SAP HANA reads the changed global.ini with hdbnsutil
+# -reconfig (SAP Help, Configuring SAP HANA System Properties), on all hosts
+# of the changed sites. Parameters that require a restart become active with
+# the next restart of SAP HANA
+- name:                                "8.0.4 TLS cipher suites - Reload global.ini without a restart of SAP HANA"
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/timeout
+      - "300"
+      - hdbnsutil
+      - -reconfig
+  become:                              true
+  become_user:                         "{{ tls_hana_sidadm }}"
+  environment:                         "{{ tls_hana_environment }}"
+  delegate_to:                         "{{ item }}"
+  vars:
+    tls_hana_target_host:              "{{ item }}"
+  loop:                                "{{ tls_hana_changed_hosts | map('extract', tls_hana_site_hosts) | flatten | list }}"
+  register:                            tls_hana_reconfig
+  failed_when:                         false
+  when:
+    - not ansible_check_mode
+    - tls_hana_changed
+    - not (tls_hana_restart_attempted | bool)
+    - inventory_hostname == tls_hana_primary_host
+
+- name:                                "8.0.4 TLS cipher suites - Record the reload of global.ini"
+  ansible.builtin.set_fact:
+    tls_hana_reconfig_results: >-
+      {%- set results = [] -%}
+      {%- for result in tls_hana_reconfig.results | default([]) if result.rc is defined -%}
+      {%-   set _ = results.append(result.item ~ ': ' ~ ('reloaded' if result.rc == 0 else 'failed (rc ' ~ result.rc ~ ')')) -%}
+      {%- endfor -%}
+      {{ results }}
+  when:                                inventory_hostname == tls_hana_primary_host
+
+- name:                                "8.0.4 TLS cipher suites - Reload of global.ini failed"
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: hdbnsutil -reconfig failed ({{ tls_hana_reconfig_results | select('search', 'failed') | join(', ') }}),
+      restart SAP HANA or run hdbnsutil -reconfig as {{ tls_hana_sidadm }} so that SAP HANA reads the changed global.ini
+  when:
+    - inventory_hostname == tls_hana_primary_host
+    - tls_hana_reconfig_results | select('search', 'failed') | list | length > 0
+
+# Reported after the stopped components were started again
+- name:                                "8.0.4 TLS cipher suites - Restart failed"
+  ansible.builtin.fail:
+    msg:                               "{{ tls_restart_errors | join('. ') }}"
+  when:                                tls_restart_errors | length > 0
+
+...
